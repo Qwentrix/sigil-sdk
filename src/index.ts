@@ -1,37 +1,53 @@
 /**
- * @qwentrix/sigil — Public API surface.
+ * @qwentrix/sigil — Micelium Sigil TypeScript/Node.js SDK.
+ *
+ * Embeds AI-agent governance (capability tokens, tool-gate preflight, DLP audit,
+ * kill-switch) into Node agents. Parity port of the Python SDK (sigil-py).
  *
  * @example
  * ```ts
  * import { SigilClient, instrumentedTool, SigilDeniedError } from "@qwentrix/sigil";
  *
- * const client = new SigilClient({
- *   agentId:  process.env.SIGIL_AGENT_ID!,
- *   apiKey:   process.env.SIGIL_API_KEY!,
- *   baseUrl:  process.env.SIGIL_BASE_URL!,
- *   failMode: "closed",
- * });
+ * const client = new SigilClient(); // config from env (SIGIL_SDK_TOKEN, ...)
  *
- * const search = instrumentedTool("zep.search", async (args) => { ... }, { riskTier: "low" });
+ * const search = instrumentedTool("zep", "search", async (q: string) => {
+ *   return await realSearch(q);
+ * }, { riskTier: "low" });
  *
- * const runner = await client.task("research", { tools: ["zep.search"], ttlSeconds: 600 });
- * await runner.run(async () => {
- *   const hits = await search({ query: "Q4 results" }, runner);
+ * await client.task(["zep.search"], { ttlSeconds: 600 }).run(async () => {
+ *   const hits = await search("Q4 results");
  *   console.log(hits);
  * });
  * ```
  */
 
-export { SigilClient } from "./client.js";
-export type { SigilClientConfig, SigilTaskScope, SigilTaskRunner } from "./client.js";
+export { SigilClient, SigilTaskContext } from "./client.js";
+export type {
+  SigilClientConfig,
+  TaskOptions,
+  AuditEvent,
+  IssueTokenParams,
+  IssueTokenResponse,
+  PreflightParams,
+  PreflightResponse,
+} from "./client.js";
 
 export { instrumentedTool, instrumentedLlm } from "./decorators.js";
-export type { InstrumentedToolOptions, InstrumentedLlmOptions } from "./decorators.js";
+export type {
+  InstrumentedToolOptions,
+  InstrumentedLlmOptions,
+  RiskTier,
+} from "./decorators.js";
 
-export { SigilDeniedError } from "./errors.js";
+export {
+  SigilDeniedError,
+  SigilUnreachableDeniedError,
+  SigilTransportError,
+  SigilApiError,
+} from "./errors.js";
 
-export { verifyToken, isToolAllowed } from "./verify.js";
-export type { TokenPayload } from "./verify.js";
+export { verifyLocal } from "./verify.js";
+export type { VerifyResult, VerifyReason, VerifyLocalOptions } from "./verify.js";
 
-export { redactArgs, hashArgs } from "./redaction.js";
+export { redactArgs, redact, redactSafe, argsHash, canonicalJson } from "./redaction.js";
 export type { RedactionResult, DlpCategory } from "./redaction.js";

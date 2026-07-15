@@ -1,421 +1,579 @@
 /**
- * SigilClient — HTTP client for sigil-core (undici-based).
+ * SigilClient — HTTP transport + task lifecycle for sigil-core.
  *
- * Handles task lifecycle (open / close), preflight checks, and audit batch
- * log emission.  All network calls use keep-alive connections via a single
- * undici `Pool` per client instance.
+ * Faithful port of sigil-py's `sigil/client.py` (with `_buffer`, `_overflow`,
+ * `_subscriber` wired in). TypeScript is async-native, so the governance flow
+ * has a single async path (no sync/async split).
  *
- * See docs/protocol.md for the full wire-protocol specification.
+ * Server contract (INTERNAL routes, scope sigil:sdk_call):
+ *   POST /internal/v1/sigil/tokens/issue        → 201 {grant_id, biscuit_token, revocation_id, expires_at}
+ *   POST /internal/v1/sigil/toolgate/preflight   → 200 {verdict, denied_reason?, required_role?}
+ *   POST /internal/v1/sigil/toolgate/log-batch   → 202 {accepted}
+ * Headers: X-Internal-Service-Token, X-Internal-Service-Account, X-Tenant-ID
+ *   (+ X-Sigil-Agent-ID on the rate-limited /toolgate/* group).
+ *
+ * Security notes:
+ *   - internalToken (SIGIL_SDK_TOKEN) is NEVER logged or put in error messages.
+ *   - biscuit tokens are never written to SDK logs, disk overflow files, or audit
+ *     events; they are transmitted to sigil-core only in the preflight request
+ *     body, per the wire protocol.
+ *   - raw tool arguments are never sent to sigil-core; only args_hash (SHA-256 of
+ *     the canonical JSON of the original args) is transmitted.
  */
-import { Pool } from "undici";
-import { SigilDeniedError } from "./errors.js";
-import { verifyToken, isToolAllowed, TokenPayload } from "./verify.js";
-import { redactArgs } from "./redaction.js";
-import { createHash } from "crypto";
+import { Agent, type Dispatcher } from "undici";
+import { randomUUID } from "crypto";
+import { LogBuffer, Flusher } from "./buffer.js";
+import { OverflowWriter } from "./overflow.js";
+import { RevocationSubscriber } from "./subscriber.js";
+import { SigilTransportError, SigilApiError } from "./errors.js";
+import { verifyLocal } from "./verify.js";
+import { currentTask } from "./context.js";
+import { setBiscuitToken } from "./internal.js";
 
-// ---------------------------------------------------------------------------
-// Public configuration types
-// ---------------------------------------------------------------------------
+/** Maximum number of events accepted by sigil-core per log-batch call. */
+const MAX_BATCH_SIZE = 100;
 
-export interface SigilClientConfig {
-  /** UUID of the registered agent. Env var: SIGIL_AGENT_ID. */
-  agentId: string;
-  /** Service account credential. Env var: SIGIL_API_KEY. */
-  apiKey: string;
-  /** sigil-core base URL. Env var: SIGIL_BASE_URL. */
-  baseUrl: string;
-  /**
-   * Fail mode: "closed" (default) denies all calls when unreachable and
-   * persists to overflow NDJSON; "open" allows calls and emits a WARN log
-   * (development only).
-   */
-  failMode?: "closed" | "open";
-}
+// ────────────────────────────────────────────────────────────────────────────
+// Public types
+// ────────────────────────────────────────────────────────────────────────────
 
-export interface SigilTaskScope {
-  tools?: string[];
-  ttlSeconds?: number;
-  maxToolCalls?: number;
-  resourceScope?: {
-    fileClassifications?: string[];
-  };
-  approvalRequiredFor?: string[];
-}
-
-// ---------------------------------------------------------------------------
-// Internal types matching wire protocol
-// ---------------------------------------------------------------------------
-
-interface TaskOpenResponse {
-  task_id: string;
-  biscuit_token: string;
-  signing_public_key: string;
-  expires_at: string;
-}
-
-interface PreflightResponse {
-  verdict: "allow" | "deny" | "pending_approval";
-  denied_reason: string | null;
-  approval_id: string | null;
-  latency_budget_ms: number | null;
-}
-
-interface AuditEvent {
+/** One audit event buffered for the log-batch endpoint (docs/protocol.md §4.1). */
+export interface AuditEvent {
   agent_id: string;
   task_id: string;
   tool_name: string;
   tool_namespace: string;
   args_hash: string;
-  args_redacted: Record<string, unknown>;
-  result_hash: string;
-  result_sampled: Record<string, unknown>;
   latency_ms: number;
-  outcome: "allowed" | "denied" | "approved";
-  denied_reason: string | null;
-  risk_tier: "low" | "med" | "high" | "critical";
+  outcome: string;
+  risk_tier: string;
+  denied_reason?: string;
+  args_redacted?: unknown;
+  fail_open?: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Task runner
-// ---------------------------------------------------------------------------
+/** SigilClient configuration. Every field falls back to an env var, then a default. */
+export interface SigilClientConfig {
+  /** sigil-core base URL. Env: SIGIL_CORE_URL (default http://sigil-core:8120). */
+  baseUrl?: string;
+  /** Internal service auth token. Env: SIGIL_SDK_TOKEN (required; never logged). */
+  internalToken?: string;
+  /** Service-account identity sent as X-Internal-Service-Account. Env: SIGIL_SERVICE_ACCOUNT. */
+  serviceAccount?: string;
+  /** Owning tenant UUID. Env: SIGIL_TENANT_ID. */
+  tenantId?: string;
+  /** Agent UUID. Env: SIGIL_AGENT_ID. */
+  agentId?: string;
+  /** Active service-account UUID. Env: SIGIL_SERVICE_ACCOUNT_ID. */
+  serviceAccountId?: string;
+  /** Fail mode. Env: SIGIL_FAIL_MODE (default "closed"). */
+  failMode?: "closed" | "open";
+  /** Biscuit verify keyring (kid → 32-byte ed25519 pubkey). Env: SIGIL_BISCUIT_PUBKEYS/PUBKEY. */
+  biscuitKeyring?: Record<string, Uint8Array>;
+  /** Active kid for kid-less token verification. Env: SIGIL_BISCUIT_ACTIVE_KID. */
+  activeKid?: string;
+  /** Per-request timeout in ms. Env: SIGIL_TIMEOUT_MS (default 5000). */
+  timeoutMs?: number;
+  /** Disk overflow directory. Env: SIGIL_OVERFLOW_DIR (default ~/.sigil/overflow). */
+  overflowDir?: string;
+  /** Redis URL for the kill-switch subscriber. Env: SIGIL_REDIS_URL (subscriber off if unset). */
+  redisUrl?: string;
+  /** Custom undici dispatcher (dependency injection for tests). */
+  dispatcher?: Dispatcher;
+}
 
-/**
- * Encapsulates a single open Sigil task.  Not safe to share across concurrent
- * call chains — each concurrent task must use its own `SigilTaskRunner`.
- */
-export class SigilTaskRunner {
-  private readonly agentId: string;
-  private readonly taskId: string;
-  private readonly token: string;
-  private readonly payload: TokenPayload;
-  private readonly publicKeyBytes: Uint8Array;
-  private readonly pool: Pool;
-  private readonly failMode: "closed" | "open";
-  private revoked = false;
-  private readonly eventBuffer: AuditEvent[] = [];
-  private flushTimer: ReturnType<typeof setInterval> | null = null;
+/** Parameters for {@link SigilClient.issueToken}. */
+export interface IssueTokenParams {
+  agentId: string;
+  serviceAccountId: string;
+  taskId: string;
+  toolAllowlist: string[];
+  ttlSeconds: number;
+  attenuationRoot?: string;
+}
 
-  constructor(
-    agentId: string,
-    taskId: string,
-    token: string,
-    publicKeyBytes: Uint8Array,
-    payload: TokenPayload,
-    pool: Pool,
-    failMode: "closed" | "open",
-  ) {
-    this.agentId = agentId;
-    this.taskId = taskId;
-    this.token = token;
-    this.publicKeyBytes = publicKeyBytes;
-    this.payload = payload;
-    this.pool = pool;
-    this.failMode = failMode;
+/** Response from the token-issue endpoint. */
+export interface IssueTokenResponse {
+  grant_id: string;
+  biscuit_token: string;
+  revocation_id: string;
+  expires_at: string;
+}
 
-    // Flush audit events every 500 ms or when buffer reaches 50 events.
-    this.flushTimer = setInterval(() => {
-      void this._flushBuffer();
-    }, 500);
+/** Parameters for {@link SigilClient.preflight}. */
+export interface PreflightParams {
+  token: string;
+  toolNamespace: string;
+  toolName: string;
+  argsHash: string;
+  agentId?: string;
+  taskId?: string;
+}
+
+/** Response from the toolgate preflight endpoint. */
+export interface PreflightResponse {
+  verdict?: string;
+  denied_reason?: string;
+  required_role?: string;
+}
+
+/** Options for {@link SigilClient.task}. */
+export interface TaskOptions {
+  agentId?: string;
+  serviceAccountId?: string;
+  ttlSeconds?: number;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Keyring env parsing
+// ────────────────────────────────────────────────────────────────────────────
+
+function addKey(keyring: Record<string, Uint8Array>, kid: string, b64: string): void {
+  const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+  if (bytes.length !== 32) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      `sigil: biscuit pubkey for kid "${kid}" decoded to ${bytes.length} bytes ` +
+        "(expected 32); key ignored.",
+    );
+    return;
   }
+  keyring[kid] = bytes;
+}
 
-  /**
-   * Executes `fn` within this task context, returning its result.
-   * Closes the task (with status "completed" or "failed") when done.
-   */
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+function parseBiscuitKeyringFromEnv(): Record<string, Uint8Array> {
+  // Null-prototype object so a kid named "__proto__" becomes a plain own
+  // property (no setter) and "constructor" is not an inherited member.
+  const keyring = Object.create(null) as Record<string, Uint8Array>;
+  const pubkeysJson = process.env["SIGIL_BISCUIT_PUBKEYS"];
+  if (pubkeysJson) {
     try {
-      const result = await fn();
-      await this._close("completed", null);
-      return result;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await this._close("failed", msg);
-      throw err;
-    } finally {
-      if (this.flushTimer !== null) {
-        clearInterval(this.flushTimer);
-        this.flushTimer = null;
-      }
-      await this._flushBuffer();
-    }
-  }
-
-  /**
-   * Executes a single instrumented tool call with preflight + audit emission.
-   * Called internally by `instrumentedTool` / `instrumentedLlm`.
-   */
-  async callTool<T>(
-    toolName: string,
-    toolNamespace: string,
-    riskTier: "low" | "med" | "high" | "critical",
-    args: Record<string, unknown>,
-    fn: () => Promise<T>,
-  ): Promise<T> {
-    if (this.revoked) {
-      throw new SigilDeniedError("SIGIL_TOKEN_REVOKED", toolName, this.taskId);
-    }
-
-    // Local token check — fast path for low-risk tools.
-    if (!isToolAllowed(this.payload, toolName)) {
-      throw new SigilDeniedError("SIGIL_TOOL_NOT_IN_SCOPE", toolName, this.taskId);
-    }
-
-    const { redacted, argsHash } = redactArgs(args);
-
-    // Preflight network call for high/critical risk tiers or every 10th call.
-    if (riskTier === "high" || riskTier === "critical") {
-      await this._preflight(toolName, argsHash, redacted);
-    }
-
-    const start = Date.now();
-    let outcome: "allowed" | "denied" | "approved" = "allowed";
-    let deniedReason: string | null = null;
-    let result: T;
-
-    try {
-      result = await fn();
-    } catch (err) {
-      outcome = "denied";
-      deniedReason = err instanceof SigilDeniedError ? err.deniedReason : "SIGIL_TOOL_ERROR";
-      throw err;
-    } finally {
-      const latencyMs = Date.now() - start;
-      const resultHash =
-        outcome === "allowed"
-          ? createHash("sha256").update("").digest("hex")
-          : createHash("sha256").update("denied").digest("hex");
-
-      this._bufferEvent({
-        agent_id: this.agentId,
-        task_id: this.taskId,
-        tool_name: toolName,
-        tool_namespace: toolNamespace,
-        args_hash: argsHash,
-        args_redacted: redacted,
-        result_hash: resultHash,
-        result_sampled: {},
-        latency_ms: latencyMs,
-        outcome,
-        denied_reason: deniedReason,
-        risk_tier: riskTier,
-      });
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    return result!;
-  }
-
-  // -------------------------------------------------------------------------
-  // Private helpers
-  // -------------------------------------------------------------------------
-
-  private async _preflight(
-    toolName: string,
-    argsHash: string,
-    argsRedacted: Record<string, unknown>,
-  ): Promise<void> {
-    try {
-      const body = JSON.stringify({
-        agent_id: this.agentId,
-        task_id: this.taskId,
-        tool_name: toolName,
-        args_hash: argsHash,
-        args_redacted: argsRedacted,
-      });
-
-      const { statusCode, body: respBody } = await this.pool.request({
-        method: "POST",
-        path: "/internal/v1/sigil/toolgate/preflight",
-        headers: {
-          "content-type": "application/json",
-          "x-sigil-agent-token": this.token,
-        },
-        body,
-      });
-
-      if (statusCode !== 200) {
-        this._handleUnreachable(toolName);
-        return;
-      }
-
-      const respText = await respBody.text();
-      const resp = JSON.parse(respText) as PreflightResponse;
-
-      if (resp.verdict === "deny") {
-        throw new SigilDeniedError(
-          resp.denied_reason ?? "SIGIL_PREFLIGHT_DENY",
-          toolName,
-          this.taskId,
-        );
-      }
-    } catch (err) {
-      if (err instanceof SigilDeniedError) {
-        throw err;
-      }
-      this._handleUnreachable(toolName);
-    }
-  }
-
-  private _handleUnreachable(toolName: string): void {
-    if (this.failMode === "closed") {
-      throw new SigilDeniedError(
-        "SIGIL_CORE_UNREACHABLE",
-        toolName,
-        this.taskId,
+      const raw = JSON.parse(pubkeysJson) as Record<string, string>;
+      for (const [kid, b64] of Object.entries(raw)) addKey(keyring, kid, b64);
+    } catch {
+      // A misconfigured pubkey env is a fail-closed condition (empty keyring →
+      // every tool call denied token_invalid); warn so it is diagnosable.
+      // eslint-disable-next-line no-console
+      console.warn(
+        "sigil: SIGIL_BISCUIT_PUBKEYS is set but contains invalid JSON; " +
+          "biscuit keyring from env is empty — pass biscuitKeyring in config or fix the env var.",
       );
     }
-    // fail_mode=open: log warning and allow call to proceed.
-    process.stderr.write(
-      `[sigil WARN] sigil-core unreachable; fail_mode=open — tool "${toolName}" proceeding without audit\n`,
-    );
+  }
+  const singleKey = process.env["SIGIL_BISCUIT_PUBKEY"];
+  const singleKid = process.env["SIGIL_BISCUIT_KID"];
+  if (singleKey && singleKid && !Object.prototype.hasOwnProperty.call(keyring, singleKid)) {
+    addKey(keyring, singleKid, singleKey);
+  }
+  return keyring;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// SigilTaskContext
+// ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * A single agent task. Open it and run work inside it with:
+ *
+ * ```ts
+ * await client.task(["zep.search", "memory.store"]).run(async () => {
+ *   const hits = await search({ query: "Q4 revenue" }); // an instrumentedTool
+ * });
+ * ```
+ *
+ * On `run()` the context issues a task-scoped biscuit token, installs itself as
+ * the current task (AsyncLocalStorage) so instrumented tools find it, executes
+ * the callback, and flushes buffered audit events on exit (including on error).
+ *
+ * The biscuit token is deliberately NOT exposed publicly; use `taskId` for
+ * correlation. Do not share one context across concurrent `run()` calls.
+ */
+export class SigilTaskContext {
+  private _taskId: string | null = null;
+  private _effectiveTools: string[] = [];
+  private readonly _effectiveAgentId: string;
+
+  constructor(
+    private readonly _client: SigilClient,
+    private readonly toolAllowlist: string[],
+    agentIdOverride: string | undefined,
+    private readonly saIdOverride: string | undefined,
+    private readonly ttlSeconds: number,
+  ) {
+    // The effective agent for this task = per-task override ?? client default.
+    // Decorators use this for the revocation check, audit attribution, and the
+    // preflight body so they always match the agent fact in the issued biscuit.
+    this._effectiveAgentId = agentIdOverride ?? _client.agentId;
   }
 
-  private _bufferEvent(event: AuditEvent): void {
-    this.eventBuffer.push(event);
-    if (this.eventBuffer.length >= 50) {
-      void this._flushBuffer();
-    }
+  /** UUID of the open task, or null before `run()`. */
+  get taskId(): string | null {
+    return this._taskId;
   }
 
-  private async _flushBuffer(): Promise<void> {
-    if (this.eventBuffer.length === 0) return;
-    const batch = this.eventBuffer.splice(0, 100);
-
-    try {
-      await this.pool.request({
-        method: "POST",
-        path: "/internal/v1/sigil/toolgate/log-batch",
-        headers: {
-          "content-type": "application/json",
-          "x-sigil-agent-token": this.token,
-        },
-        body: JSON.stringify({ events: batch }),
-      });
-    } catch {
-      // Overflow handling deferred to v1 GA; events silently dropped in the stub.
-    }
+  /** @internal — used by decorators; must never be logged. */
+  get client(): SigilClient {
+    return this._client;
   }
 
-  private async _close(
-    status: "completed" | "failed",
-    errorMsg: string | null,
-  ): Promise<void> {
-    try {
-      await this.pool.request({
-        method: "POST",
-        path: `/internal/v1/sigil/tasks/${this.taskId}/close`,
-        headers: {
-          "content-type": "application/json",
-          "x-sigil-agent-token": this.token,
-        },
-        body: JSON.stringify({ status, error_msg: errorMsg }),
-      });
-    } catch {
-      // Best-effort close; sigil-core has TTL-based auto-close as fallback.
-    }
+  /** @internal — effective agent id for this task (override ?? client default). */
+  get effectiveAgentId(): string {
+    return this._effectiveAgentId;
   }
 
-  /** Called by the revocation subscriber when a matching revoke event arrives. */
-  revoke(): void {
-    this.revoked = true;
+  /** @internal — effective tools warmed from the issued token. */
+  get effectiveTools(): string[] {
+    return this._effectiveTools;
   }
 
   /**
-   * Re-verifies the cached task token against the stored public key.
-   * Called on the freshness-probe cycle (every 10th tool call) to detect
-   * server-side key rotation.
-   *
-   * @returns `true` if the token is still valid, `false` if it has expired.
+   * Open the task, run `fn` within its governance context, then flush audit
+   * events. Returns `fn`'s result; re-throws any error after flushing.
    */
-  revalidateToken(): boolean {
+  async run<T>(fn: () => T | Promise<T>): Promise<T> {
+    const saId = this.saIdOverride ?? this._client.serviceAccountId;
+    const taskId = randomUUID();
+    this._taskId = taskId;
+
+    const resp = await this._client.issueToken({
+      agentId: this._effectiveAgentId,
+      serviceAccountId: saId,
+      taskId,
+      toolAllowlist: this.toolAllowlist,
+      ttlSeconds: this.ttlSeconds,
+    });
+    // The token lives only in the module-private WeakMap (internal.ts) so it is
+    // not reachable via any property of the exported SigilTaskContext.
+    setBiscuitToken(this, resp.biscuit_token);
+
+    // Warm the effective tool set via local verification. With no keyring we
+    // cannot verify — per-call verifyLocal then denies each tool with
+    // token_invalid, the correct fail-closed behaviour for a misconfigured SDK.
+    if (Object.keys(this._client.biscuitKeyring).length > 0) {
+      const vr = verifyLocal(resp.biscuit_token, this._client.biscuitKeyring, {
+        activeKid: this._client.activeKid || undefined,
+      });
+      this._effectiveTools = vr.ok ? vr.effectiveTools : [];
+    } else {
+      this._effectiveTools = [...this.toolAllowlist];
+    }
+
     try {
-      verifyToken(this.token, this.publicKeyBytes);
-      return true;
-    } catch {
-      return false;
+      return await currentTask.run(this, async () => fn());
+    } finally {
+      // Best-effort drain of buffered audit events for this task.
+      try {
+        await this._client.flush();
+      } catch {
+        /* swallow — never mask the callback's result/error */
+      }
     }
   }
 }
 
-// ---------------------------------------------------------------------------
+// ────────────────────────────────────────────────────────────────────────────
 // SigilClient
-// ---------------------------------------------------------------------------
+// ────────────────────────────────────────────────────────────────────────────
 
-/**
- * Thread-safe HTTP client to sigil-core.
- *
- * One `Pool` (undici) is created per client instance and reused for all tasks.
- * The client also subscribes to the Redis `drm:revocation-events` channel to
- * enforce sub-1-second kill-switch propagation (revocation subscriber is wired
- * in `client.ts` initialisation — Redis dependency deferred to a non-stub
- * implementation).
- */
 export class SigilClient {
-  private readonly config: Required<SigilClientConfig>;
-  private readonly pool: Pool;
+  readonly baseUrl: string;
+  readonly serviceAccount: string;
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly serviceAccountId: string;
+  readonly failMode: "closed" | "open";
+  readonly biscuitKeyring: Record<string, Uint8Array>;
+  readonly activeKid: string;
+  readonly timeoutMs: number;
 
-  constructor(config: SigilClientConfig) {
-    this.config = {
-      failMode: "closed",
-      ...config,
-    };
-    this.pool = new Pool(this.config.baseUrl, {
-      connections: 10,
-      pipelining: 1,
-    });
-  }
+  // NEVER expose — the internalauth service credential.
+  private readonly internalToken: string;
+  private readonly dispatcher: Dispatcher;
+  private readonly ownsDispatcher: boolean;
 
-  /**
-   * Opens a new task and returns a `SigilTaskRunner` that wraps the task
-   * lifecycle.
-   *
-   * @param taskType Human-readable task type (e.g. "summarize-document").
-   * @param scope    Scope constraints for this task execution.
-   */
-  async task(taskType: string, scope: SigilTaskScope): Promise<SigilTaskRunner> {
-    const body = JSON.stringify({
-      agent_id: this.config.agentId,
-      task_type: taskType,
-      scope_json: scope,
-      initiated_by_user_id: null,
-    });
+  private readonly logBuffer: LogBuffer;
+  private readonly overflow: OverflowWriter;
+  private readonly flusher: Flusher;
+  private readonly subscriber: RevocationSubscriber | null;
+  private closed = false;
 
-    const { statusCode, body: respBody } = await this.pool.request({
-      method: "POST",
-      path: "/internal/v1/sigil/tasks/open",
-      headers: {
-        "content-type": "application/json",
-        "x-internal-secret": this.config.apiKey,
-      },
-      body,
-    });
+  constructor(config: SigilClientConfig = {}) {
+    this.baseUrl = (config.baseUrl || process.env["SIGIL_CORE_URL"] || "http://sigil-core:8120").replace(
+      /\/+$/,
+      "",
+    );
+    this.internalToken = config.internalToken || process.env["SIGIL_SDK_TOKEN"] || "";
+    // Default is the "sigil-python-sdk" account because that is the ONLY SDK
+    // service account currently registered in sigil-core's INTERNAL_SERVICE_ACCOUNTS.
+    // Defaulting to an unregistered "sigil-node-sdk" would make every request 401
+    // until that account is provisioned in compose (a backend change out of ENT-78
+    // scope). Once a dedicated node-sdk account exists, set SIGIL_SERVICE_ACCOUNT
+    // (or the serviceAccount config) to it for a distinct audit identity.
+    const serviceAccountExplicit = config.serviceAccount || process.env["SIGIL_SERVICE_ACCOUNT"] || "";
+    this.serviceAccount = serviceAccountExplicit || "sigil-python-sdk";
+    this.tenantId = config.tenantId || process.env["SIGIL_TENANT_ID"] || "";
+    this.agentId = config.agentId || process.env["SIGIL_AGENT_ID"] || "";
+    this.serviceAccountId =
+      config.serviceAccountId || process.env["SIGIL_SERVICE_ACCOUNT_ID"] || "";
+    this.failMode = (config.failMode || process.env["SIGIL_FAIL_MODE"] || "closed") as
+      | "closed"
+      | "open";
+    this.biscuitKeyring = config.biscuitKeyring ?? parseBiscuitKeyringFromEnv();
+    this.activeKid = config.activeKid || process.env["SIGIL_BISCUIT_ACTIVE_KID"] || "";
+    const envTimeout = process.env["SIGIL_TIMEOUT_MS"];
+    this.timeoutMs = config.timeoutMs ?? (envTimeout ? parseInt(envTimeout, 10) : 5000);
 
-    if (statusCode !== 201) {
-      const errText = await respBody.text();
-      throw new Error(`sigil-core task open failed (HTTP ${statusCode}): ${errText}`);
+    if (this.failMode !== "closed" && this.failMode !== "open") {
+      throw new Error('SigilClient: failMode must be "closed" or "open"');
+    }
+    if (!this.internalToken) {
+      throw new Error(
+        "SigilClient: internalToken is required. Pass it directly or set SIGIL_SDK_TOKEN.",
+      );
     }
 
-    const resp = JSON.parse(await respBody.text()) as TaskOpenResponse;
+    // Warn on plaintext HTTP to a non-loopback host.
+    try {
+      const u = new URL(this.baseUrl);
+      if (u.protocol === "http:" && u.hostname !== "localhost" && u.hostname !== "127.0.0.1") {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `sigil: baseUrl ${this.baseUrl} uses http:// with a non-localhost host; use https:// in production.`,
+        );
+      }
+    } catch {
+      /* invalid URL surfaces on first request */
+    }
 
-    const publicKeyBytes = Buffer.from(
-      resp.signing_public_key.replace(/-/g, "+").replace(/_/g, "/"),
-      "base64",
+    if (this.failMode === "open") {
+      // eslint-disable-next-line no-console
+      console.warn(
+        "sigil: failMode='open' — tool calls will be ALLOWED when sigil-core is unreachable. " +
+          "This is a DEVELOPMENT-ONLY setting. NEVER deploy in production.",
+      );
+    }
+
+    if (!serviceAccountExplicit) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        "sigil: serviceAccount defaulted to 'sigil-python-sdk' (the only account currently " +
+          "registered in sigil-core). Set SIGIL_SERVICE_ACCOUNT once a dedicated node-sdk " +
+          "account is provisioned so audit records attribute this SDK correctly.",
+      );
+    }
+
+    if (config.dispatcher) {
+      this.dispatcher = config.dispatcher;
+      this.ownsDispatcher = false;
+    } else {
+      this.dispatcher = new Agent({
+        headersTimeout: this.timeoutMs,
+        bodyTimeout: this.timeoutMs,
+      });
+      this.ownsDispatcher = true;
+    }
+
+    // Audit pipeline.
+    this.logBuffer = new LogBuffer();
+    this.overflow = new OverflowWriter(config.overflowDir, this.agentId);
+    this.flusher = new Flusher(this.logBuffer, this, this.overflow);
+    this.flusher.start();
+
+    // Kill-switch subscriber — only when a Redis URL and tenant are configured.
+    const redisUrl = config.redisUrl || process.env["SIGIL_REDIS_URL"] || "";
+    if (redisUrl && this.tenantId) {
+      this.subscriber = new RevocationSubscriber(this.tenantId, this.agentId, redisUrl);
+      void this.subscriber.start();
+    } else {
+      this.subscriber = null;
+    }
+  }
+
+  // ── Lifecycle ──────────────────────────────────────────────────────────────
+
+  /** Stop background work and do a final synchronous flush. Idempotent. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.subscriber?.stop();
+    this.flusher.stop();
+    try {
+      await this.flusher.flushAll();
+    } catch {
+      // eslint-disable-next-line no-console
+      console.warn("sigil: final flush on close() raised; some events may be lost");
+    }
+    if (this.ownsDispatcher) {
+      try {
+        await this.dispatcher.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // ── Revocation (used by decorators) ─────────────────────────────────────────
+
+  /** True if `agentId`/`taskId` is revoked. No network; false if subscriber off. */
+  isRevoked(agentId: string, taskId: string | undefined): boolean {
+    return this.subscriber?.isRevoked(agentId, taskId) ?? false;
+  }
+
+  /** @internal — buffer one audit event for the background flusher. */
+  pushAudit(event: AuditEvent): void {
+    this.logBuffer.push(event);
+  }
+
+  /** @internal — write one event straight to disk overflow (fail-closed denials). */
+  overflowWrite(event: AuditEvent): void {
+    this.overflow.write(event);
+  }
+
+  /** @internal — drain buffered audit events now (task exit). */
+  async flush(): Promise<void> {
+    await this.flusher.flushAll();
+  }
+
+  // ── Header helpers ──────────────────────────────────────────────────────────
+
+  private baseHeaders(): Record<string, string> {
+    return {
+      "content-type": "application/json",
+      "x-internal-service-token": this.internalToken,
+      "x-internal-service-account": this.serviceAccount,
+      "x-tenant-id": this.tenantId,
+    };
+  }
+
+  private toolgateHeaders(agentId?: string): Record<string, string> {
+    const h = this.baseHeaders();
+    const id = agentId || this.agentId;
+    if (id) h["x-sigil-agent-id"] = id;
+    return h;
+  }
+
+  private async post(
+    path: string,
+    headers: Record<string, string>,
+    body: unknown,
+  ): Promise<{ statusCode: number; text: string }> {
+    let res: Dispatcher.ResponseData;
+    try {
+      res = await this.dispatcher.request({
+        origin: this.baseUrl,
+        path,
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        headersTimeout: this.timeoutMs,
+        bodyTimeout: this.timeoutMs,
+      });
+    } catch (e) {
+      throw new SigilTransportError("transport error reaching sigil-core", {
+        method: "POST",
+        url: `${this.baseUrl}${path}`,
+      });
+    }
+    // The bodyTimeout (and any mid-stream reset) fires here, not on request().
+    // Route a body-read failure through the same fail-mode path as a connect
+    // failure so it never escapes governanceCheck as a raw undici error.
+    let text: string;
+    try {
+      text = await res.body.text();
+    } catch (e) {
+      throw new SigilTransportError("transport error reading sigil-core response body", {
+        method: "POST",
+        url: `${this.baseUrl}${path}`,
+      });
+    }
+    return { statusCode: res.statusCode, text };
+  }
+
+  // ── Endpoints ───────────────────────────────────────────────────────────────
+
+  /** POST /internal/v1/sigil/tokens/issue → 201. */
+  async issueToken(params: IssueTokenParams): Promise<IssueTokenResponse> {
+    const body: Record<string, unknown> = {
+      agent_id: params.agentId,
+      service_account_id: params.serviceAccountId,
+      task_id: params.taskId,
+      tool_allowlist: params.toolAllowlist,
+      ttl_seconds: params.ttlSeconds,
+    };
+    if (params.attenuationRoot !== undefined) body["attenuation_root"] = params.attenuationRoot;
+
+    const { statusCode, text } = await this.post(
+      "/internal/v1/sigil/tokens/issue",
+      this.baseHeaders(),
+      body,
     );
-    const payload = verifyToken(resp.biscuit_token, new Uint8Array(publicKeyBytes));
+    if (statusCode !== 201) {
+      throw new SigilApiError(`issueToken: expected 201, got ${statusCode}`, { statusCode });
+    }
+    return this.parseJson<IssueTokenResponse>(text, statusCode, "issueToken");
+  }
 
-    return new SigilTaskRunner(
-      this.config.agentId,
-      resp.task_id,
-      resp.biscuit_token,
-      new Uint8Array(publicKeyBytes),
-      payload,
-      this.pool,
-      this.config.failMode,
+  /** POST /internal/v1/sigil/toolgate/preflight → 200. */
+  async preflight(params: PreflightParams): Promise<PreflightResponse> {
+    const body: Record<string, unknown> = {
+      token: params.token,
+      tool_namespace: params.toolNamespace,
+      tool_name: params.toolName,
+      args_hash: params.argsHash,
+    };
+    const effectiveAgent = params.agentId || this.agentId;
+    if (effectiveAgent) body["agent_id"] = effectiveAgent;
+    if (params.taskId) body["task_id"] = params.taskId;
+
+    const { statusCode, text } = await this.post(
+      "/internal/v1/sigil/toolgate/preflight",
+      this.toolgateHeaders(params.agentId),
+      body,
+    );
+    if (statusCode !== 200) {
+      throw new SigilApiError(`preflight: expected 200, got ${statusCode}`, { statusCode });
+    }
+    return this.parseJson<PreflightResponse>(text, statusCode, "preflight");
+  }
+
+  /** POST /internal/v1/sigil/toolgate/log-batch → 202. */
+  async logBatch(events: AuditEvent[]): Promise<{ accepted: number }> {
+    if (events.length > MAX_BATCH_SIZE) {
+      throw new Error(
+        `logBatch: batch size ${events.length} exceeds the maximum of ${MAX_BATCH_SIZE} events per call`,
+      );
+    }
+    const { statusCode, text } = await this.post(
+      "/internal/v1/sigil/toolgate/log-batch",
+      this.toolgateHeaders(),
+      { events },
+    );
+    if (statusCode !== 202) {
+      throw new SigilApiError(`logBatch: expected 202, got ${statusCode}`, { statusCode });
+    }
+    return this.parseJson<{ accepted: number }>(text, statusCode, "logBatch");
+  }
+
+  /** Returns a `SigilTaskContext` for the given tool allowlist. Use `.run(fn)`. */
+  task(toolAllowlist: string[], opts: TaskOptions = {}): SigilTaskContext {
+    return new SigilTaskContext(
+      this,
+      toolAllowlist,
+      opts.agentId,
+      opts.serviceAccountId,
+      opts.ttlSeconds ?? 3600,
     );
   }
 
-  /** Releases underlying connection pool resources. */
-  async close(): Promise<void> {
-    await this.pool.close();
+  private parseJson<T>(text: string, statusCode: number, op: string): T {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // A success status with a non-JSON body (WAF/nginx HTML) → SigilApiError so
+      // it routes through the fail-mode path instead of escaping as a parse error.
+      throw new SigilApiError(`${op}: response body is not valid JSON (status=${statusCode})`, {
+        statusCode,
+      });
+    }
   }
 }
