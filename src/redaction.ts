@@ -50,22 +50,26 @@ export interface RedactionResult {
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 
 // Email address.
-const EMAIL_RE = /\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b/g;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 // US phone number: optional +1 country code, 10 digits with common separators.
-const PHONE_RE = /(?<!\d)(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)/g;
+const PHONE_RE = /(?<!\d)(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)/g;
 
 // Credit card: grouped 4-4-4-{1,4} with space/hyphen separators, OR compact 13-16 digits.
-const CC_RE = /\b(?:\d{4}[ \-]\d{4}[ \-]\d{4}[ \-]\d{1,4}|\d{13,16})\b/g;
+const CC_RE = /\b(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,4}|\d{13,16})\b/g;
 
 // AWS access key ID: well-known 4-char prefix + 16 uppercase alphanumerics.
 const AWS_KEY_RE = /(?:AKIA|ASIA|AROA|AIPA|AIDA|AIFA)[A-Z0-9]{16}/g;
 
 // Bearer token in an Authorization header value.
+// NOTE: the `\-` inside [A-Za-z0-9\-._~+/=] is NOT a useless escape — it sits
+// between `9` (0x39) and `.` (0x2E); unescaped, `9-.` would form an invalid
+// (descending) range and throw. Do not "clean up" these backslashes.
 const BEARER_RE = /Bearer\s+[A-Za-z0-9\-._~+/=]{20,}/gi;
 
 // API key assignments: api_key=VALUE, api-key: VALUE, apikey=VALUE.
-const API_KEY_RE = /api[_\-]?key\s*[:=]\s*[A-Za-z0-9\-._~+/=]{16,}/gi;
+// (Same `\-` caveat as BEARER_RE applies to the value charset below.)
+const API_KEY_RE = /api[_-]?key\s*[:=]\s*[A-Za-z0-9\-._~+/=]{16,}/gi;
 
 // IP address — IPv4 (strict octet validation) and common IPv6 forms.
 const IP_RE = new RegExp(

@@ -26,11 +26,7 @@ interface MintOpts {
   signWith?: Uint8Array;
 }
 
-function mintToken(
-  secretKey: Uint8Array,
-  blocks: MintBlock[],
-  opts: MintOpts = {},
-): string {
+function mintToken(secretKey: Uint8Array, blocks: MintBlock[], opts: MintOpts = {}): string {
   const payload = {
     v: 1,
     kid: opts.kid ?? "",
@@ -164,9 +160,9 @@ describe("verifyLocal", () => {
       }).ok,
     ).toBe(true);
     // After expiry → denied.
-    expect(
-      verifyLocal(token, keyring, { now: new Date("2026-07-01T00:00:00Z") }).reason,
-    ).toBe("task_expired");
+    expect(verifyLocal(token, keyring, { now: new Date("2026-07-01T00:00:00Z") }).reason).toBe(
+      "task_expired",
+    );
   });
 
   it("computes effective tools as the INTERSECTION across blocks", () => {
@@ -183,9 +179,7 @@ describe("verifyLocal", () => {
     expect(r.ok).toBe(true);
     expect(r.effectiveTools.sort()).toEqual(["ns.b", "ns.c"]);
     // A tool dropped by attenuation is out of scope.
-    expect(verifyLocal(token, keyring, { requiredTool: "ns.a" }).reason).toBe(
-      "tool_not_in_scope",
-    );
+    expect(verifyLocal(token, keyring, { requiredTool: "ns.a" }).reason).toBe("tool_not_in_scope");
     expect(verifyLocal(token, keyring, { requiredTool: "ns.b" }).ok).toBe(true);
   });
 
@@ -208,7 +202,9 @@ describe("verifyLocal", () => {
     const token = mintToken(kp.secretKey, [{ facts: authorityFacts(["zep.search"]) }], {
       kid: KID,
     });
-    const r = verifyLocal(token, keyring, { expectedTenant: "99999999-9999-9999-9999-999999999999" });
+    const r = verifyLocal(token, keyring, {
+      expectedTenant: "99999999-9999-9999-9999-999999999999",
+    });
     expect(r.ok).toBe(false);
     expect(r.reason).toBe("tenant_mismatch");
     expect(r.tenantId).toBe(TENANT);

@@ -16,7 +16,7 @@
  */
 import nacl from "tweetnacl";
 
-const CHECK_EXPIRY_PREFIX = 'check if time($t), $t < ';
+const CHECK_EXPIRY_PREFIX = "check if time($t), $t < ";
 
 /** Decodes a base64url (no-padding / URL-safe) string into a Uint8Array. */
 function b64urlDecode(input: string): Uint8Array {

@@ -298,10 +298,11 @@ export class SigilClient {
   private closed = false;
 
   constructor(config: SigilClientConfig = {}) {
-    this.baseUrl = (config.baseUrl || process.env["SIGIL_CORE_URL"] || "http://sigil-core:8120").replace(
-      /\/+$/,
-      "",
-    );
+    this.baseUrl = (
+      config.baseUrl ||
+      process.env["SIGIL_CORE_URL"] ||
+      "http://sigil-core:8120"
+    ).replace(/\/+$/, "");
     this.internalToken = config.internalToken || process.env["SIGIL_SDK_TOKEN"] || "";
     // Default is the "sigil-python-sdk" account because that is the ONLY SDK
     // service account currently registered in sigil-core's INTERNAL_SERVICE_ACCOUNTS.
@@ -309,7 +310,8 @@ export class SigilClient {
     // until that account is provisioned in compose (a backend change out of ENT-78
     // scope). Once a dedicated node-sdk account exists, set SIGIL_SERVICE_ACCOUNT
     // (or the serviceAccount config) to it for a distinct audit identity.
-    const serviceAccountExplicit = config.serviceAccount || process.env["SIGIL_SERVICE_ACCOUNT"] || "";
+    const serviceAccountExplicit =
+      config.serviceAccount || process.env["SIGIL_SERVICE_ACCOUNT"] || "";
     this.serviceAccount = serviceAccountExplicit || "sigil-python-sdk";
     this.tenantId = config.tenantId || process.env["SIGIL_TENANT_ID"] || "";
     this.agentId = config.agentId || process.env["SIGIL_AGENT_ID"] || "";

@@ -3,13 +3,7 @@
  * Mirrors sigil-py tests/test_redaction.py.
  */
 import { describe, it, expect } from "vitest";
-import {
-  redact,
-  redactArgs,
-  redactSafe,
-  argsHash,
-  canonicalJson,
-} from "../src/redaction.js";
+import { redact, redactArgs, redactSafe, argsHash, canonicalJson } from "../src/redaction.js";
 
 describe("redact", () => {
   it("redacts an SSN", () => {
