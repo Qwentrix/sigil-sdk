@@ -41,8 +41,47 @@ import {
 import { argsHash, redactSafe } from "./redaction.js";
 import { verifyLocal } from "./verify.js";
 import { getBiscuitToken } from "./internal.js";
+import { performance } from "node:perf_hooks";
 
 const HIGH_RISK_TIERS = new Set<string>(["high", "critical"]);
+
+// Terminal approval statuses from intelligent-automation (via sigil-core's proxy).
+const APPROVAL_TERMINAL = new Set<string>(["approved", "rejected", "expired"]);
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * ENT-81/SG-4: block-poll a pending approval until it resolves, times out, or the
+ * status endpoint becomes unreachable. Returns one of:
+ *   "approved" | "rejected" | "expired" | "timeout" | "unavailable".
+ *
+ * Every non-"approved" outcome is a FAIL-CLOSED denial at the call site. A status
+ * poll that fails (transport / API error) is deliberately NOT routed through the
+ * client failMode — an approval-gated call must never proceed ungoverned when the
+ * decision cannot be confirmed. The local approvalTimeoutMs is the authoritative
+ * bound; the server-sent expires_at is advisory (#307).
+ */
+async function pollApproval(client: SigilClient, approvalId: string): Promise<string> {
+  // Monotonic clock (unaffected by NTP/DST jumps) so the deadline can neither be
+  // shortened (false timeout) nor extended by a wall-clock adjustment mid-poll.
+  const deadline = performance.now() + client.approvalTimeoutMs;
+  for (;;) {
+    let status: string;
+    try {
+      status = await client.approvalStatus(approvalId);
+    } catch {
+      // Do NOT apply failMode here — an approval-gated call must never proceed
+      // ungoverned. ANY error (transport, API, or unexpected) fails closed.
+      return "unavailable";
+    }
+    if (APPROVAL_TERMINAL.has(status)) return status;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return "timeout";
+    // Cap the sleep to the time left so a poll interval larger than the remaining
+    // window cannot push the actual wait past approvalTimeoutMs.
+    await sleep(Math.min(client.approvalPollIntervalMs, remaining));
+  }
+}
 const VALID_RISK_TIERS = new Set<string>(["low", "med", "high", "critical"]);
 
 /** Risk classification for an instrumented tool/LLM call. */
@@ -213,14 +252,41 @@ async function governanceCheck(
         );
         throw new SigilDeniedError(reason, toolFqn, taskId);
       } else if (v === "approve") {
-        // v1: approval gates are v2 — treat approve as deny.
-        client.pushAudit(
-          makeEvent(agentId, taskId, toolFqn, namespace, ah, 0, "denied", riskTier, {
-            deniedReason: "approval_required",
-            argsRedacted,
-          }),
-        );
-        throw new SigilDeniedError("approval_required", toolFqn, taskId);
+        // ENT-81/SG-4: a HIGH/CRITICAL tool call needs human approval. sigil-core has
+        // opened an intelligent-automation approval; block-poll its status until a
+        // sigil_approver resolves it (or we time out / it becomes unreachable). Every
+        // non-approved outcome is FAIL-CLOSED (deny).
+        const approvalId = verdict.approval_id;
+        if (!approvalId) {
+          // approve verdict with no approval id → the gate could not be opened
+          // server-side; fail closed.
+          client.pushAudit(
+            makeEvent(agentId, taskId, toolFqn, namespace, ah, 0, "denied", riskTier, {
+              deniedReason: "approval_service_unavailable",
+              argsRedacted,
+            }),
+          );
+          throw new SigilDeniedError("approval_service_unavailable", toolFqn, taskId);
+        }
+        const outcome = await pollApproval(client, approvalId);
+        if (outcome !== "approved") {
+          const reason =
+            outcome === "rejected"
+              ? "approval_rejected"
+              : outcome === "expired"
+                ? "approval_expired"
+                : outcome === "timeout"
+                  ? "approval_timeout"
+                  : "approval_service_unavailable";
+          client.pushAudit(
+            makeEvent(agentId, taskId, toolFqn, namespace, ah, 0, "denied", riskTier, {
+              deniedReason: reason,
+              argsRedacted,
+            }),
+          );
+          throw new SigilDeniedError(reason, toolFqn, taskId);
+        }
+        // outcome === "approved": fall through to execute.
       } else if (v !== "allow") {
         // Unknown verdict — fail closed.
         client.pushAudit(

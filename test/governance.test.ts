@@ -213,17 +213,113 @@ describe("governance flow", () => {
     expect(logged.find((e) => e.tool_name === "zep.search")?.denied_reason).toBe("agent_revoked");
   });
 
-  it("high-risk tool: preflight 'approve' is treated as deny (v1 has no approval gates)", async () => {
-    const { mockAgent } = buildMock(mintBiscuit(["danger.op"]));
+  // ── ENT-81/SG-4 approval gate ─────────────────────────────────────────────
+
+  function approveMock(statusReply: { code: number; body?: unknown } | null): {
+    mockAgent: MockAgentType;
+    logged: AuditEvent[];
+  } {
+    const { mockAgent, logged } = buildMock(mintBiscuit(["danger.op"]));
     mockAgent
       .get(ORIGIN)
       .intercept({ path: "/internal/v1/sigil/toolgate/preflight", method: "POST" })
       .reply(200, { verdict: "approve", approval_id: "ap-1" })
       .persist();
-    const client = mkClient(mockAgent);
+    if (statusReply) {
+      mockAgent
+        .get(ORIGIN)
+        .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1", method: "GET" })
+        .reply(statusReply.code, statusReply.body ?? {})
+        .persist();
+    }
+    return { mockAgent, logged };
+  }
+
+  const fastPoll = { approvalPollIntervalMs: 1, approvalTimeoutMs: 50 };
+
+  it("approve → approved: polls status, then executes the tool", async () => {
+    const { mockAgent } = approveMock({ code: 200, body: { status: "approved" } });
+    const client = mkClient(mockAgent, fastPoll);
+    let ran = false;
+    const op = instrumentedTool(
+      "danger",
+      "op",
+      async () => {
+        ran = true;
+        return "done";
+      },
+      { riskTier: "critical" },
+    );
+    const result = await client.task(["danger.op"]).run(async () => op());
+    expect(result).toBe("done");
+    expect(ran).toBe(true);
+  });
+
+  it("approve → rejected: fails closed with approval_rejected", async () => {
+    const { mockAgent } = approveMock({ code: 200, body: { status: "rejected" } });
+    const client = mkClient(mockAgent, fastPoll);
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "high" });
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_rejected",
+    });
+  });
+
+  it("approve → expired: fails closed with approval_expired", async () => {
+    const { mockAgent } = approveMock({ code: 200, body: { status: "expired" } });
+    const client = mkClient(mockAgent, fastPoll);
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "high" });
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_expired",
+    });
+  });
+
+  it("approve → always pending: local timeout → approval_timeout", async () => {
+    const { mockAgent } = approveMock({ code: 200, body: { status: "pending" } });
+    const client = mkClient(mockAgent, fastPoll);
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "high" });
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_timeout",
+    });
+  });
+
+  it("approve → status endpoint errors: fails closed even with failMode=open", async () => {
+    // A status-poll failure must NEVER apply failMode — an approval-gated call cannot
+    // proceed ungoverned when the decision cannot be confirmed.
+    const { mockAgent } = approveMock({ code: 500 });
+    const client = mkClient(mockAgent, { ...fastPoll, failMode: "open" });
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "high" });
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_service_unavailable",
+    });
+  });
+
+  it("approve → timeout is bounded by approvalTimeoutMs, not the poll interval", async () => {
+    // pollInterval (5000ms) >> timeout (20ms): the sleep must be capped to the remaining
+    // window so the wait cannot overshoot the timeout.
+    const { mockAgent } = approveMock({ code: 200, body: { status: "pending" } });
+    const client = mkClient(mockAgent, {
+      approvalPollIntervalMs: 5000,
+      approvalTimeoutMs: 20,
+    });
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "high" });
+    const start = performance.now();
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_timeout",
+    });
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it("approve with no approval_id: fails closed, never polls", async () => {
+    const { mockAgent } = buildMock(mintBiscuit(["danger.op"]));
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/preflight", method: "POST" })
+      .reply(200, { verdict: "approve" }) // no approval_id
+      .persist();
+    const client = mkClient(mockAgent, fastPoll);
     const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "critical" });
     await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
-      deniedReason: "approval_required",
+      deniedReason: "approval_service_unavailable",
     });
   });
 

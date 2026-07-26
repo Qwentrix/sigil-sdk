@@ -196,4 +196,49 @@ describe("SigilClient transport", () => {
       /internalToken is required/,
     );
   });
+
+  // ── ENT-81/SG-4: approvalStatus + config validation ──────────────────────
+
+  it("approvalStatus returns the status string on 200", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1", method: "GET" })
+      .reply(200, { status: "approved" });
+    const client = mkClient(mockAgent);
+    await expect(client.approvalStatus("ap-1")).resolves.toBe("approved");
+  });
+
+  it("approvalStatus throws SigilApiError when status is missing", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1", method: "GET" })
+      .reply(200, {}); // no status field — must fail fast, not look like pending
+    const client = mkClient(mockAgent);
+    await expect(client.approvalStatus("ap-1")).rejects.toBeInstanceOf(SigilApiError);
+  });
+
+  it("approvalStatus throws SigilApiError on a non-200 (e.g. 404)", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/nope", method: "GET" })
+      .reply(404, {});
+    const client = mkClient(mockAgent);
+    await expect(client.approvalStatus("nope")).rejects.toBeInstanceOf(SigilApiError);
+  });
+
+  it("rejects non-finite approval timeout/interval config", () => {
+    for (const bad of [NaN, Infinity, 0, -1]) {
+      expect(() => mkClient(newMockAgent(), { approvalTimeoutMs: bad })).toThrow(
+        /approvalTimeoutMs/,
+      );
+    }
+    for (const bad of [NaN, Infinity, 0]) {
+      expect(() => mkClient(newMockAgent(), { approvalPollIntervalMs: bad })).toThrow(
+        /approvalPollIntervalMs/,
+      );
+    }
+  });
 });

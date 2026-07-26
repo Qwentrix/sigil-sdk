@@ -74,6 +74,14 @@ export interface SigilClientConfig {
   activeKid?: string;
   /** Per-request timeout in ms. Env: SIGIL_TIMEOUT_MS (default 5000). */
   timeoutMs?: number;
+  /**
+   * ENT-81/SG-4 approval gate: max time to block polling a HIGH/CRITICAL tool call's
+   * approval before failing closed ("approval_timeout"). Env: SIGIL_APPROVAL_TIMEOUT_MS
+   * (default 300000). This local bound is authoritative; the server-sent expires_at is advisory.
+   */
+  approvalTimeoutMs?: number;
+  /** Interval between approval-status polls in ms. Env: SIGIL_APPROVAL_POLL_INTERVAL_MS (default 2000). */
+  approvalPollIntervalMs?: number;
   /** Disk overflow directory. Env: SIGIL_OVERFLOW_DIR (default ~/.sigil/overflow). */
   overflowDir?: string;
   /** Redis URL for the kill-switch subscriber. Env: SIGIL_REDIS_URL (subscriber off if unset). */
@@ -115,6 +123,10 @@ export interface PreflightResponse {
   verdict?: string;
   denied_reason?: string;
   required_role?: string;
+  /** ENT-81/SG-4: present when verdict === "approve" and the gate was opened. */
+  approval_id?: string;
+  /** ENT-81/SG-4: RFC3339 server-side approval deadline (advisory to the SDK). */
+  expires_at?: string;
 }
 
 /** Options for {@link SigilClient.task}. */
@@ -285,6 +297,8 @@ export class SigilClient {
   readonly biscuitKeyring: Record<string, Uint8Array>;
   readonly activeKid: string;
   readonly timeoutMs: number;
+  readonly approvalTimeoutMs: number;
+  readonly approvalPollIntervalMs: number;
 
   // NEVER expose — the internalauth service credential.
   private readonly internalToken: string;
@@ -324,9 +338,23 @@ export class SigilClient {
     this.activeKid = config.activeKid || process.env["SIGIL_BISCUIT_ACTIVE_KID"] || "";
     const envTimeout = process.env["SIGIL_TIMEOUT_MS"];
     this.timeoutMs = config.timeoutMs ?? (envTimeout ? parseInt(envTimeout, 10) : 5000);
+    const envApTimeout = process.env["SIGIL_APPROVAL_TIMEOUT_MS"];
+    this.approvalTimeoutMs =
+      config.approvalTimeoutMs ?? (envApTimeout ? parseInt(envApTimeout, 10) : 300000);
+    const envApInterval = process.env["SIGIL_APPROVAL_POLL_INTERVAL_MS"];
+    this.approvalPollIntervalMs =
+      config.approvalPollIntervalMs ?? (envApInterval ? parseInt(envApInterval, 10) : 2000);
 
     if (this.failMode !== "closed" && this.failMode !== "open") {
       throw new Error('SigilClient: failMode must be "closed" or "open"');
+    }
+    // Number.isFinite rejects NaN AND Infinity — either would make the poll loop never
+    // time out (a hung, ungated tool call).
+    if (!Number.isFinite(this.approvalTimeoutMs) || this.approvalTimeoutMs <= 0) {
+      throw new Error("SigilClient: approvalTimeoutMs must be a finite number > 0");
+    }
+    if (!Number.isFinite(this.approvalPollIntervalMs) || this.approvalPollIntervalMs <= 0) {
+      throw new Error("SigilClient: approvalPollIntervalMs must be a finite number > 0");
     }
     if (!this.internalToken) {
       throw new Error(
@@ -491,6 +519,38 @@ export class SigilClient {
     return { statusCode: res.statusCode, text };
   }
 
+  private async get(
+    path: string,
+    headers: Record<string, string>,
+  ): Promise<{ statusCode: number; text: string }> {
+    let res: Dispatcher.ResponseData;
+    try {
+      res = await this.dispatcher.request({
+        origin: this.baseUrl,
+        path,
+        method: "GET",
+        headers,
+        headersTimeout: this.timeoutMs,
+        bodyTimeout: this.timeoutMs,
+      });
+    } catch (e) {
+      throw new SigilTransportError("transport error reaching sigil-core", {
+        method: "GET",
+        url: `${this.baseUrl}${path}`,
+      });
+    }
+    let text: string;
+    try {
+      text = await res.body.text();
+    } catch (e) {
+      throw new SigilTransportError("transport error reading sigil-core response body", {
+        method: "GET",
+        url: `${this.baseUrl}${path}`,
+      });
+    }
+    return { statusCode: res.statusCode, text };
+  }
+
   // ── Endpoints ───────────────────────────────────────────────────────────────
 
   /** POST /internal/v1/sigil/tokens/issue → 201. */
@@ -536,6 +596,33 @@ export class SigilClient {
       throw new SigilApiError(`preflight: expected 200, got ${statusCode}`, { statusCode });
     }
     return this.parseJson<PreflightResponse>(text, statusCode, "preflight");
+  }
+
+  /**
+   * GET /internal/v1/sigil/toolgate/approval/:id → 200 {status}. ENT-81/SG-4.
+   *
+   * Polls a pending approval's status. The tenant is derived server-side from
+   * sigil-core's verified context (this SDK's scoped token), so a caller can only
+   * read approvals in its own tenant. Any non-200 (incl. 404 for an unknown /
+   * cross-tenant id) throws SigilApiError; transport failures throw
+   * SigilTransportError. Callers MUST fail closed (deny) on either.
+   */
+  async approvalStatus(approvalId: string): Promise<string> {
+    const { statusCode, text } = await this.get(
+      `/internal/v1/sigil/toolgate/approval/${encodeURIComponent(approvalId)}`,
+      this.toolgateHeaders(),
+    );
+    if (statusCode !== 200) {
+      throw new SigilApiError(`approvalStatus: expected 200, got ${statusCode}`, { statusCode });
+    }
+    const parsed = this.parseJson<{ status?: string }>(text, statusCode, "approvalStatus");
+    const status = parsed.status ?? "";
+    if (!status) {
+      // A missing/empty status must fail fast (→ fail-closed deny at the poll site)
+      // rather than looking like "pending" and stalling the poll for the full timeout.
+      throw new SigilApiError("approvalStatus: response missing 'status' field", { statusCode });
+    }
+    return status;
   }
 
   /** POST /internal/v1/sigil/toolgate/log-batch → 202. */
