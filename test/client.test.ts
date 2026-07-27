@@ -242,3 +242,73 @@ describe("SigilClient transport", () => {
     }
   });
 });
+
+// ── ENT-82: one-shot approval redemption ───────────────────────────────────
+
+describe("SigilClient.redeemApproval", () => {
+  it("POSTs the token to .../:id/redeem and returns the parsed one-shot grant", async () => {
+    const mockAgent = newMockAgent();
+    let captured: { body?: string } = {};
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1/redeem", method: "POST" })
+      .reply((opts) => {
+        captured = { body: opts.body as string };
+        return {
+          statusCode: 200,
+          data: {
+            one_shot_token: "payload.sig",
+            revocation_id: "rev-1",
+            expires_at: "2030-01-01T00:00:00Z",
+            tool_name: "zep.search",
+          },
+        };
+      });
+
+    const client = mkClient(mockAgent);
+    const res = await client.redeemApproval("ap-1", "task-biscuit");
+    expect(JSON.parse(captured.body ?? "{}")).toEqual({ token: "task-biscuit" });
+    expect(res.revocation_id).toBe("rev-1");
+    expect(res.tool_name).toBe("zep.search");
+  });
+
+  it("throws SigilApiError on 409 (already redeemed / replay), carrying the status code", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1/redeem", method: "POST" })
+      .reply(409, { error: "already redeemed" });
+    const client = mkClient(mockAgent);
+    const err = await client.redeemApproval("ap-1", "tok").catch((e) => e);
+    expect(err).toBeInstanceOf(SigilApiError);
+    expect((err as SigilApiError).statusCode).toBe(409);
+  });
+
+  it("throws SigilApiError when the 200 response is missing revocation_id", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1/redeem", method: "POST" })
+      .reply(200, { one_shot_token: "payload.sig", tool_name: "zep.search" }); // no revocation_id
+    const client = mkClient(mockAgent);
+    await expect(client.redeemApproval("ap-1", "tok")).rejects.toBeInstanceOf(SigilApiError);
+  });
+
+  it("wraps a connection failure in SigilTransportError", async () => {
+    const mockAgent = newMockAgent(); // net disabled, no intercept registered
+    const client = mkClient(mockAgent);
+    await expect(client.redeemApproval("ap-1", "tok")).rejects.toBeInstanceOf(SigilTransportError);
+  });
+
+  it("percent-encodes the approval id in the path", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/a%2Fb/redeem", method: "POST" })
+      .reply(200, { revocation_id: "rev-1" });
+    const client = mkClient(mockAgent);
+    await expect(client.redeemApproval("a/b", "tok")).resolves.toMatchObject({
+      revocation_id: "rev-1",
+    });
+  });
+});

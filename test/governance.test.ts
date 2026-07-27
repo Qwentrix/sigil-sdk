@@ -215,7 +215,15 @@ describe("governance flow", () => {
 
   // ── ENT-81/SG-4 approval gate ─────────────────────────────────────────────
 
-  function approveMock(statusReply: { code: number; body?: unknown } | null): {
+  function approveMock(
+    statusReply: { code: number; body?: unknown } | null,
+    // ENT-82: the approved path redeems for a one-shot grant. Default a success so
+    // approved tests execute; override to assert fail-closed on redeem failure.
+    redeemReply: { code: number; body?: unknown } = {
+      code: 200,
+      body: { revocation_id: "rev-1", one_shot_token: "os", tool_name: "danger.op" },
+    },
+  ): {
     mockAgent: MockAgentType;
     logged: AuditEvent[];
   } {
@@ -232,6 +240,11 @@ describe("governance flow", () => {
         .reply(statusReply.code, statusReply.body ?? {})
         .persist();
     }
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/approval/ap-1/redeem", method: "POST" })
+      .reply(redeemReply.code, redeemReply.body ?? {})
+      .persist();
     return { mockAgent, logged };
   }
 
@@ -253,6 +266,44 @@ describe("governance flow", () => {
     const result = await client.task(["danger.op"]).run(async () => op());
     expect(result).toBe("done");
     expect(ran).toBe(true);
+  });
+
+  it("approve → redeem 409: denies (approval_replayed), tool not run", async () => {
+    // ENT-82: the approval was already redeemed → single-use exhausted → fail closed.
+    const { mockAgent } = approveMock({ code: 200, body: { status: "approved" } }, { code: 409 });
+    const client = mkClient(mockAgent, fastPoll);
+    let ran = false;
+    const op = instrumentedTool(
+      "danger",
+      "op",
+      async () => {
+        ran = true;
+        return "done";
+      },
+      { riskTier: "critical" },
+    );
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_replayed",
+    });
+    expect(ran).toBe(false);
+  });
+
+  it("approve → redeem 502: denies (approval_token_unavailable)", async () => {
+    const { mockAgent } = approveMock({ code: 200, body: { status: "approved" } }, { code: 502 });
+    const client = mkClient(mockAgent, fastPoll);
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "critical" });
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_token_unavailable",
+    });
+  });
+
+  it("approve → approved: records the one-shot grant id in the audit event", async () => {
+    const { mockAgent, logged } = approveMock({ code: 200, body: { status: "approved" } });
+    const client = mkClient(mockAgent, fastPoll);
+    const op = instrumentedTool("danger", "op", async () => "done", { riskTier: "critical" });
+    await client.task(["danger.op"]).run(async () => op());
+    const allowed = logged.find((e) => e.tool_name === "danger.op" && e.outcome === "allowed");
+    expect(allowed?.approval_grant_id).toBe("rev-1");
   });
 
   it("approve → rejected: fails closed with approval_rejected", async () => {
@@ -291,6 +342,27 @@ describe("governance flow", () => {
     await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
       deniedReason: "approval_service_unavailable",
     });
+  });
+
+  it("approve → redeem fails: fails closed even with failMode=open (M-4)", async () => {
+    // A post-preflight redeem failure must NEVER be treated as "preflight unreachable" and
+    // routed through failMode=open — the governed call has to fail CLOSED regardless.
+    const { mockAgent } = approveMock({ code: 200, body: { status: "approved" } }, { code: 502 });
+    const client = mkClient(mockAgent, { ...fastPoll, failMode: "open" });
+    let ran = false;
+    const op = instrumentedTool(
+      "danger",
+      "op",
+      async () => {
+        ran = true;
+        return "done";
+      },
+      { riskTier: "critical" },
+    );
+    await expect(client.task(["danger.op"]).run(async () => op())).rejects.toMatchObject({
+      deniedReason: "approval_token_unavailable",
+    });
+    expect(ran).toBe(false);
   });
 
   it("approve → timeout is bounded by approvalTimeoutMs, not the poll interval", async () => {

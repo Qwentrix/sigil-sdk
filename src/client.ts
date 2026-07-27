@@ -50,6 +50,8 @@ export interface AuditEvent {
   denied_reason?: string;
   args_redacted?: unknown;
   fail_open?: boolean;
+  /** ENT-82: revocation_id of the one-shot single-use grant this approved call ran under. */
+  approval_grant_id?: string;
 }
 
 /** SigilClient configuration. Every field falls back to an env var, then a default. */
@@ -623,6 +625,36 @@ export class SigilClient {
       throw new SigilApiError("approvalStatus: response missing 'status' field", { statusCode });
     }
     return status;
+  }
+
+  /**
+   * POST /internal/v1/sigil/toolgate/approval/:id/redeem → 200
+   * {one_shot_token, revocation_id, expires_at, tool_name}. ENT-82/SG-4.
+   *
+   * Call exactly once after {@link approvalStatus} returns "approved". sigil-core derives
+   * the approved tool + agent from the approval record (never from this call), verifies
+   * `token` authorizes that tool and belongs to that agent, and atomically consumes a
+   * single-use nonce before minting the one-shot token. The `revocation_id` is proof the
+   * call ran under a fresh, human-approved, single-use grant.
+   *
+   * Throws {@link SigilApiError} on any non-200 (409 = already redeemed; the `statusCode`
+   * distinguishes it) or {@link SigilTransportError} on network failure. The caller MUST
+   * fail closed on either.
+   */
+  async redeemApproval(approvalId: string, token: string): Promise<Record<string, unknown>> {
+    const { statusCode, text } = await this.post(
+      `/internal/v1/sigil/toolgate/approval/${encodeURIComponent(approvalId)}/redeem`,
+      this.toolgateHeaders(),
+      { token },
+    );
+    if (statusCode !== 200) {
+      throw new SigilApiError(`redeemApproval: expected 200, got ${statusCode}`, { statusCode });
+    }
+    const parsed = this.parseJson<{ revocation_id?: string }>(text, statusCode, "redeemApproval");
+    if (!parsed.revocation_id) {
+      throw new SigilApiError("redeemApproval: response missing 'revocation_id'", { statusCode });
+    }
+    return parsed as Record<string, unknown>;
   }
 
   /** POST /internal/v1/sigil/toolgate/log-batch → 202. */

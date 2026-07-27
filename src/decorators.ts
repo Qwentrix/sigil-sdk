@@ -118,7 +118,12 @@ function makeEvent(
   latencyMs: number,
   outcome: string,
   riskTier: string,
-  extra: { deniedReason?: string; argsRedacted?: unknown; failOpen?: boolean } = {},
+  extra: {
+    deniedReason?: string;
+    argsRedacted?: unknown;
+    failOpen?: boolean;
+    approvalGrantId?: string;
+  } = {},
 ): AuditEvent {
   const ev: AuditEvent = {
     agent_id: agentId,
@@ -133,6 +138,8 @@ function makeEvent(
   if (extra.deniedReason !== undefined) ev.denied_reason = extra.deniedReason;
   if (extra.argsRedacted !== undefined) ev.args_redacted = extra.argsRedacted;
   if (extra.failOpen) ev.fail_open = true;
+  // ENT-82: revocation_id of the one-shot single-use grant this approved call ran under.
+  if (extra.approvalGrantId) ev.approval_grant_id = extra.approvalGrantId;
   return ev;
 }
 
@@ -180,9 +187,10 @@ function handlePreflightUnreachable(
 }
 
 /**
- * Governance steps 2-4. Returns the fail_open flag (true only when sigil-core is
- * unreachable and failMode="open"). Raises SigilDeniedError / SigilUnreachable-
- * DeniedError on any denial.
+ * Governance steps 2-4. Returns `{ failOpen, approvalGrantId }`: failOpen is true only
+ * when sigil-core is unreachable and failMode="open"; approvalGrantId is the one-shot
+ * grant's revocation_id when an approval was redeemed (ENT-82), else undefined. Raises
+ * SigilDeniedError / SigilUnreachableDeniedError on any denial.
  */
 async function governanceCheck(
   task: SigilTaskContext,
@@ -195,7 +203,7 @@ async function governanceCheck(
   agentId: string,
   taskId: string,
   argsRedacted: unknown,
-): Promise<boolean> {
+): Promise<{ failOpen: boolean; approvalGrantId?: string }> {
   // ── Step 2: revocation check (in-memory, no network) ──────────────────────
   if (client.isRevoked(agentId, taskId)) {
     client.pushAudit(
@@ -230,6 +238,11 @@ async function governanceCheck(
 
   // ── Step 4: preflight (high / critical only) ──────────────────────────────
   let failOpen = false;
+  let approvalGrantId: string | undefined;
+  // Tracks whether the preflight call itself returned. Only a failure BEFORE this point is
+  // "preflight unreachable" (fail-mode-sensitive); a later error on the poll/redeem path is a
+  // governed-call failure that must ALWAYS fail closed, never honour fail-mode=open.
+  let preflightPassed = false;
   if (HIGH_RISK_TIERS.has(riskTier)) {
     try {
       const verdict = await client.preflight({
@@ -240,6 +253,7 @@ async function governanceCheck(
         agentId,
         taskId,
       });
+      preflightPassed = true;
       // Null / empty / unknown verdict → fail closed (deny).
       const v = verdict.verdict || "deny";
       if (v === "deny") {
@@ -286,7 +300,31 @@ async function governanceCheck(
           );
           throw new SigilDeniedError(reason, toolFqn, taskId);
         }
-        // outcome === "approved": fall through to execute.
+        // outcome === "approved": redeem once for a one-shot single-use grant (ENT-82).
+        // Fail CLOSED on any redeem failure — a governed call must never proceed without a
+        // confirmed single-use redemption. 409 → approval_replayed; else token_unavailable.
+        try {
+          const redeemResult = await client.redeemApproval(approvalId, biscuit);
+          const rid = redeemResult.revocation_id;
+          // Defence-in-depth: client.redeemApproval already throws on a missing grant id;
+          // never proceed without proof of a single-use redemption.
+          if (typeof rid !== "string" || !rid) {
+            throw new SigilApiError("redeemApproval: missing revocation_id", { statusCode: 200 });
+          }
+          approvalGrantId = rid;
+        } catch (e) {
+          const reason =
+            e instanceof SigilApiError && e.statusCode === 409
+              ? "approval_replayed"
+              : "approval_token_unavailable";
+          client.pushAudit(
+            makeEvent(agentId, taskId, toolFqn, namespace, ah, 0, "denied", riskTier, {
+              deniedReason: reason,
+              argsRedacted,
+            }),
+          );
+          throw new SigilDeniedError(reason, toolFqn, taskId);
+        }
       } else if (v !== "allow") {
         // Unknown verdict — fail closed.
         client.pushAudit(
@@ -301,24 +339,37 @@ async function governanceCheck(
     } catch (e) {
       if (e instanceof SigilDeniedError) throw e;
       if (e instanceof SigilTransportError || e instanceof SigilApiError) {
-        // Widen beyond transport: an API error (503/429/500) is also treated as
-        // unreachable and routed through the fail-mode path.
-        failOpen = handlePreflightUnreachable(
-          client,
-          toolFqn,
-          namespace,
-          ah,
-          riskTier,
-          agentId,
-          taskId,
-          argsRedacted,
-        );
+        if (!preflightPassed) {
+          // The preflight call itself was unreachable (503/429/500/transport) — route
+          // through the configured fail mode (open only in dev).
+          failOpen = handlePreflightUnreachable(
+            client,
+            toolFqn,
+            namespace,
+            ah,
+            riskTier,
+            agentId,
+            taskId,
+            argsRedacted,
+          );
+        } else {
+          // Defence-in-depth: preflight already succeeded, so this error came from the
+          // poll/redeem path of a governed HIGH/CRITICAL call. It must NEVER be treated as
+          // "preflight unreachable" / honour fail-mode=open — fail CLOSED (deny).
+          client.pushAudit(
+            makeEvent(agentId, taskId, toolFqn, namespace, ah, 0, "denied", riskTier, {
+              deniedReason: "approval_token_unavailable",
+              argsRedacted,
+            }),
+          );
+          throw new SigilDeniedError("approval_token_unavailable", toolFqn, taskId);
+        }
       } else {
         throw e;
       }
     }
   }
-  return failOpen;
+  return { failOpen, approvalGrantId };
 }
 
 /**
@@ -336,6 +387,7 @@ async function executeAudit<T>(
   riskTier: string,
   failOpen: boolean,
   argsRedacted: unknown,
+  approvalGrantId: string | undefined,
 ): Promise<T> {
   const t0 = Date.now();
   let outcome = "allowed";
@@ -350,6 +402,7 @@ async function executeAudit<T>(
       makeEvent(agentId, taskId, toolFqn, namespace, ah, latencyMs, outcome, riskTier, {
         argsRedacted,
         failOpen,
+        approvalGrantId,
       }),
     );
   }
@@ -402,7 +455,7 @@ export function instrumentedTool<A extends unknown[], R>(
 
     const ah = argsHash(rawArgs(args));
 
-    const failOpen = await governanceCheck(
+    const { failOpen, approvalGrantId } = await governanceCheck(
       task,
       client,
       toolFqn,
@@ -426,6 +479,7 @@ export function instrumentedTool<A extends unknown[], R>(
       riskTier,
       failOpen,
       undefined,
+      approvalGrantId,
     );
   };
 }
@@ -465,7 +519,7 @@ export function instrumentedLlm<A extends unknown[], R>(
     const ah = argsHash(raw); // over UNREDACTED original
     const redacted = redactSafe(raw); // DLP-scrubbed copy for the audit log
 
-    const failOpen = await governanceCheck(
+    const { failOpen, approvalGrantId } = await governanceCheck(
       task,
       client,
       toolFqn,
@@ -489,6 +543,7 @@ export function instrumentedLlm<A extends unknown[], R>(
       riskTier,
       failOpen,
       redacted,
+      approvalGrantId,
     );
   };
 }
