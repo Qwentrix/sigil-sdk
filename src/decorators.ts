@@ -109,6 +109,80 @@ function rawArgs(args: unknown[]): Record<string, unknown> {
   return { args, kwargs: {} };
 }
 
+/**
+ * Extract the prompt text from the arguments of an instrumented LLM call so that
+ * entropy is computed correctly regardless of calling convention.
+ *
+ * Handles three common LLM SDK styles:
+ *   (a) Single positional string: `chat("hello")` → returns args[0].
+ *   (b) Messages array: `chat([{role:"user", content:"hello"}])` → joins string
+ *       `content` fields with a newline separator.
+ *   (c) Options object with a `prompt`, `input`, or `content` string property:
+ *       `chat({prompt: "hello"})` → returns that property's value.
+ *
+ * Never throws. Returns "" for any unrecognised shape so entropy gracefully falls
+ * back to 0 rather than crashing the governed call.
+ */
+function extractPromptText(args: unknown[]): string {
+  try {
+    const first = args[0];
+    if (typeof first === "string") {
+      return first;
+    }
+    if (Array.isArray(first)) {
+      // Messages-array style: [{role: "user", content: "..."}, ...]
+      // Join all string `content` fields; skip anything non-string (tool result buffers etc.).
+      const parts: string[] = [];
+      for (const msg of first) {
+        if (msg !== null && typeof msg === "object" && "content" in msg) {
+          const c = (msg as Record<string, unknown>)["content"];
+          if (typeof c === "string") parts.push(c);
+        }
+      }
+      return parts.join("\n");
+    }
+    if (first !== null && typeof first === "object") {
+      // Options-object style: {prompt: "..."} or {input: "..."} or {content: "..."}
+      const obj = first as Record<string, unknown>;
+      for (const key of ["prompt", "input", "content"] as const) {
+        if (typeof obj[key] === "string") return obj[key] as string;
+      }
+    }
+  } catch {
+    // Never propagate extraction errors into the governed call path.
+  }
+  return "";
+}
+
+/**
+ * Compute base-2 Shannon entropy over the character frequency distribution of
+ * `text`. Empty or all-whitespace input returns 0. Used by instrumentedLlm to
+ * surface prompt complexity in the audit event (SG-5).
+ *
+ * @example
+ * shannonEntropy("")        // → 0
+ * shannonEntropy("aaaa")    // → 0   (single symbol)
+ * shannonEntropy("abcd")    // → 2   (four equally-likely symbols)
+ */
+export function shannonEntropy(text: string): number {
+  const stripped = text.trim();
+  if (!stripped) return 0;
+  // Spread into an array to iterate Unicode code points (not UTF-16 code units),
+  // matching Python's len() / iteration behaviour for non-BMP characters (e.g. emoji).
+  const chars = [...stripped];
+  const len = chars.length;
+  const freq = new Map<string, number>();
+  for (const ch of chars) {
+    freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  }
+  let h = 0;
+  for (const count of freq.values()) {
+    const p = count / len;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
 function makeEvent(
   agentId: string,
   taskId: string,
@@ -123,6 +197,7 @@ function makeEvent(
     argsRedacted?: unknown;
     failOpen?: boolean;
     approvalGrantId?: string;
+    promptEntropy?: number;
   } = {},
 ): AuditEvent {
   const ev: AuditEvent = {
@@ -134,6 +209,7 @@ function makeEvent(
     latency_ms: latencyMs,
     outcome,
     risk_tier: riskTier,
+    prompt_entropy: extra.promptEntropy ?? 0,
   };
   if (extra.deniedReason !== undefined) ev.denied_reason = extra.deniedReason;
   if (extra.argsRedacted !== undefined) ev.args_redacted = extra.argsRedacted;
@@ -388,8 +464,9 @@ async function executeAudit<T>(
   failOpen: boolean,
   argsRedacted: unknown,
   approvalGrantId: string | undefined,
+  promptEntropy = 0,
 ): Promise<T> {
-  const t0 = Date.now();
+  const t0 = performance.now();
   let outcome = "allowed";
   try {
     return await fn();
@@ -397,12 +474,13 @@ async function executeAudit<T>(
     outcome = "error";
     throw e;
   } finally {
-    const latencyMs = Date.now() - t0;
+    const latencyMs = Math.max(0, Math.round(performance.now() - t0));
     client.pushAudit(
       makeEvent(agentId, taskId, toolFqn, namespace, ah, latencyMs, outcome, riskTier, {
         argsRedacted,
         failOpen,
         approvalGrantId,
+        promptEntropy,
       }),
     );
   }
@@ -519,6 +597,10 @@ export function instrumentedLlm<A extends unknown[], R>(
     const ah = argsHash(raw); // over UNREDACTED original
     const redacted = redactSafe(raw); // DLP-scrubbed copy for the audit log
 
+    // SG-5: extract the prompt text using the robust helper (handles string,
+    // messages-array, and options-object calling conventions) and compute entropy.
+    const entropy = shannonEntropy(extractPromptText(args));
+
     const { failOpen, approvalGrantId } = await governanceCheck(
       task,
       client,
@@ -544,6 +626,7 @@ export function instrumentedLlm<A extends unknown[], R>(
       failOpen,
       redacted,
       approvalGrantId,
+      entropy,
     );
   };
 }

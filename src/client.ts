@@ -52,6 +52,8 @@ export interface AuditEvent {
   fail_open?: boolean;
   /** ENT-82: revocation_id of the one-shot single-use grant this approved call ran under. */
   approval_grant_id?: string;
+  /** SG-5: base-2 Shannon entropy of the prompt text (0 for non-LLM tool calls). */
+  prompt_entropy: number;
 }
 
 /** SigilClient configuration. Every field falls back to an env var, then a default. */

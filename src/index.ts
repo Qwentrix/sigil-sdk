@@ -32,7 +32,7 @@ export type {
   PreflightResponse,
 } from "./client.js";
 
-export { instrumentedTool, instrumentedLlm } from "./decorators.js";
+export { instrumentedTool, instrumentedLlm, shannonEntropy } from "./decorators.js";
 export type { InstrumentedToolOptions, InstrumentedLlmOptions, RiskTier } from "./decorators.js";
 
 export {

@@ -510,3 +510,143 @@ describe("governance flow", () => {
     ).toThrow(/invalid riskTier/);
   });
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// SG-5: shannonEntropy unit tests
+// ────────────────────────────────────────────────────────────────────────────
+
+import { shannonEntropy } from "../src/index.js";
+
+describe("shannonEntropy", () => {
+  it("returns 0 for empty string", () => {
+    expect(shannonEntropy("")).toBe(0);
+  });
+
+  it("returns 0 for whitespace-only string", () => {
+    expect(shannonEntropy("   \t\n  ")).toBe(0);
+  });
+
+  it("returns 0 for a single repeated character", () => {
+    expect(shannonEntropy("aaaaaaa")).toBe(0);
+  });
+
+  it("returns 2 bits for four equally-likely distinct characters", () => {
+    // "abcd": 4 chars, each p=0.25 → H = 2.0
+    expect(shannonEntropy("abcd")).toBeCloseTo(2.0, 9);
+  });
+
+  it("high-variety text has greater entropy than single-char text", () => {
+    const low = shannonEntropy("aaaaaaa");
+    const high = shannonEntropy("the quick brown fox jumps over the lazy dog");
+    expect(high).toBeGreaterThan(low);
+  });
+
+  it("returns a number", () => {
+    expect(typeof shannonEntropy("hello world")).toBe("number");
+  });
+
+  it("returns a finite positive number for a string containing non-BMP characters (emoji)", () => {
+    // Each emoji is a surrogate pair in UTF-16 (2 code units) but ONE code point.
+    // The spread iterator yields code points, so "😀😀😀😁" has 4 unique/repeated chars,
+    // not 8 UTF-16 units. The result must be finite and > 0 (two distinct emoji symbols).
+    const result = shannonEntropy("😀😀😁😁");
+    expect(Number.isFinite(result)).toBe(true);
+    expect(result).toBeGreaterThan(0);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// SG-5: audit event fields — latency_ms and prompt_entropy
+// ────────────────────────────────────────────────────────────────────────────
+
+describe("SG-5 audit fields", () => {
+  it("instrumentedLlm audit event has non-zero prompt_entropy and numeric latency_ms", async () => {
+    const biscuit = mintBiscuit(["llm.chat"]);
+    const { mockAgent, logged } = buildMock(biscuit);
+    const client = mkClient(mockAgent);
+
+    const chat = instrumentedLlm("llm", "chat", async (prompt: string) => `echo:${prompt}`);
+    // High-variety prompt → non-zero entropy.
+    await client.task(["llm.chat"]).run(async () => chat("the quick brown fox jumps over the lazy dog"));
+
+    const ev = logged.find((e) => e.tool_name === "llm.chat");
+    expect(ev).toBeDefined();
+    expect(typeof ev?.prompt_entropy).toBe("number");
+    expect(ev!.prompt_entropy!).toBeGreaterThan(0);
+    expect(typeof ev?.latency_ms).toBe("number");
+    expect(ev!.latency_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("instrumentedTool audit event has prompt_entropy === 0", async () => {
+    const biscuit = mintBiscuit(["ns.action"]);
+    const { mockAgent, logged } = buildMock(biscuit);
+    const client = mkClient(mockAgent);
+
+    const action = instrumentedTool("ns", "action", async (x: number) => x + 1);
+    await client.task(["ns.action"]).run(async () => action(41));
+
+    const ev = logged.find((e) => e.tool_name === "ns.action");
+    expect(ev).toBeDefined();
+    expect(ev?.prompt_entropy).toBe(0);
+    expect(typeof ev?.latency_ms).toBe("number");
+    expect(ev!.latency_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("instrumentedLlm with single-char repeated prompt has lower entropy than varied prompt", async () => {
+    const biscuit = mintBiscuit(["llm.mono"]);
+    const { mockAgent, logged } = buildMock(biscuit);
+    const client = mkClient(mockAgent);
+
+    const mono = instrumentedLlm("llm", "mono", async (p: string) => p);
+    await client.task(["llm.mono"]).run(async () => mono("aaaaaaa"));
+
+    const ev = logged.find((e) => e.tool_name === "llm.mono");
+    expect(ev).toBeDefined();
+    // Single repeated char → entropy should be 0
+    expect(ev?.prompt_entropy).toBe(0);
+  });
+
+  it("instrumentedLlm called with a messages array produces prompt_entropy > 0", async () => {
+    // Mirrors FIX 4: messages-array calling convention must extract content
+    // and yield non-zero entropy for a varied prompt.
+    const biscuit = mintBiscuit(["llm.msgs"]);
+    const { mockAgent, logged } = buildMock(biscuit);
+    const client = mkClient(mockAgent);
+
+    // Typed as unknown[] to match instrumentedLlm's generic args at call time.
+    const chat = instrumentedLlm(
+      "llm",
+      "msgs",
+      async (..._args: unknown[]) => "reply",
+    );
+    const messages = [
+      { role: "system", content: "You are a helpful assistant." },
+      { role: "user", content: "the quick brown fox jumps over the lazy dog" },
+    ];
+    await client.task(["llm.msgs"]).run(async () => chat(messages));
+
+    const ev = logged.find((e) => e.tool_name === "llm.msgs");
+    expect(ev).toBeDefined();
+    expect(ev!.prompt_entropy).toBeGreaterThan(0);
+  });
+
+  it("instrumentedLlm with a non-string, non-extractable first arg produces prompt_entropy === 0", async () => {
+    // When the first arg has none of the recognised extraction shapes, entropy must
+    // fall back to 0 rather than throwing.
+    const biscuit = mintBiscuit(["llm.opaque"]);
+    const { mockAgent, logged } = buildMock(biscuit);
+    const client = mkClient(mockAgent);
+
+    const opaque = instrumentedLlm(
+      "llm",
+      "opaque",
+      async (..._args: unknown[]) => "reply",
+    );
+    // A numeric first arg has no extractable text.
+    await client.task(["llm.opaque"]).run(async () => opaque(42));
+
+    const ev = logged.find((e) => e.tool_name === "llm.opaque");
+    expect(ev).toBeDefined();
+    expect(ev!.prompt_entropy).toBe(0);
+  });
+});
