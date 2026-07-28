@@ -38,6 +38,8 @@ export type { InstrumentedToolOptions, InstrumentedLlmOptions, RiskTier } from "
 export {
   SigilDeniedError,
   SigilUnreachableDeniedError,
+  AgentQuarantinedError,
+  TERMINAL_QUARANTINE_REASONS,
   SigilTransportError,
   SigilApiError,
 } from "./errors.js";

@@ -37,6 +37,8 @@ import {
   SigilUnreachableDeniedError,
   SigilTransportError,
   SigilApiError,
+  AgentQuarantinedError,
+  TERMINAL_QUARANTINE_REASONS,
 } from "./errors.js";
 import { argsHash, redactSafe } from "./redaction.js";
 import { verifyLocal } from "./verify.js";
@@ -340,6 +342,18 @@ async function governanceCheck(
             argsRedacted,
           }),
         );
+        // SG-6 (ENT-86c): a cascade-revocation containment surfaced on the preflight deny
+        // path is TERMINAL — throw the distinct AgentQuarantinedError so a caller's
+        // retry/backoff wrapper stops rather than hammering a permanently-denying endpoint.
+        // Subclass of SigilDeniedError, so existing `instanceof SigilDeniedError` handlers
+        // still catch it. Scope: preflight deny path only; a generic kill-switch revocation
+        // (the in-memory subscriber above) is a separate signal that stays "agent_revoked".
+        // Trim+lowercase before matching so a stray-cased/whitespaced server value still
+        // classifies terminal (fail-safe: a miss only downgrades to the retryable base class —
+        // it never turns a deny into an allow).
+        if (TERMINAL_QUARANTINE_REASONS.has(reason.trim().toLowerCase())) {
+          throw new AgentQuarantinedError(reason, toolFqn, taskId);
+        }
         throw new SigilDeniedError(reason, toolFqn, taskId);
       } else if (v === "approve") {
         // ENT-81/SG-4: a HIGH/CRITICAL tool call needs human approval. sigil-core has

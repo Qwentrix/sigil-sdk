@@ -51,6 +51,35 @@ export class SigilUnreachableDeniedError extends SigilDeniedError {
 }
 
 /**
+ * SG-6 (ENT-86c): denial reasons that mean the agent has been CONTAINED by the
+ * cascade-revocation pipeline. These are TERMINAL — the agent's session content
+ * keys are quarantined / crypto-erased server-side, so every subsequent governed
+ * call for this agent keeps being denied. Retrying only hammers a permanently-
+ * denying endpoint. Keep in sync with shared/sigilreason and the sigil-py SDK.
+ */
+export const TERMINAL_QUARANTINE_REASONS: ReadonlySet<string> = new Set([
+  "agent_quarantined",
+  "agent_revoked_anomaly",
+]);
+
+/**
+ * Thrown when a tool call is denied because the agent has been contained by SG-6
+ * cascade revocation (`deniedReason` in {@link TERMINAL_QUARANTINE_REASONS}).
+ *
+ * Extends {@link SigilDeniedError} so existing `instanceof SigilDeniedError`
+ * handlers still catch it, but it is a distinct, TERMINAL type: a retry/backoff
+ * wrapper should recognise it and stop re-issuing the call (and typically halt
+ * the agent), because the containment is server-side and permanent.
+ */
+export class AgentQuarantinedError extends SigilDeniedError {
+  constructor(deniedReason: string, toolName: string, taskId: string) {
+    super(deniedReason, toolName, taskId);
+    this.name = "AgentQuarantinedError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/**
  * Thrown when an HTTP call to sigil-core fails at the transport level —
  * connection refused, timeout, DNS failure: no HTTP response was received.
  *

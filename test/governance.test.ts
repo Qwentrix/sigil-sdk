@@ -12,6 +12,7 @@ import {
   SigilClient,
   SigilDeniedError,
   SigilUnreachableDeniedError,
+  AgentQuarantinedError,
   instrumentedTool,
   instrumentedLlm,
   argsHash,
@@ -163,6 +164,66 @@ describe("governance flow", () => {
       deniedReason: "policy_x",
     });
     expect(ran).toBe(false);
+  });
+
+  it("SG-6: cascade-revocation denial raises terminal AgentQuarantinedError", async () => {
+    for (const reason of ["agent_quarantined", "agent_revoked_anomaly"]) {
+      const { mockAgent } = buildMock(mintBiscuit(["danger.op"]));
+      mockAgent
+        .get(ORIGIN)
+        .intercept({ path: "/internal/v1/sigil/toolgate/preflight", method: "POST" })
+        .reply(200, { verdict: "deny", denied_reason: reason })
+        .persist();
+      const client = mkClient(mockAgent);
+
+      let ran = false;
+      const op = instrumentedTool(
+        "danger",
+        "op",
+        async () => {
+          ran = true;
+        },
+        { riskTier: "critical" },
+      );
+
+      const err = await client
+        .task(["danger.op"])
+        .run(async () => op())
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      // Distinct terminal type, and still a SigilDeniedError, carrying the full
+      // deniedReason / toolName / taskId contract.
+      expect(err).toBeInstanceOf(AgentQuarantinedError);
+      expect(err).toBeInstanceOf(SigilDeniedError);
+      expect((err as AgentQuarantinedError).deniedReason).toBe(reason);
+      expect((err as AgentQuarantinedError).toolName).toBe("danger.op");
+      expect(typeof (err as AgentQuarantinedError).taskId).toBe("string");
+      expect((err as AgentQuarantinedError).taskId.length).toBeGreaterThan(0);
+      expect(ran).toBe(false);
+    }
+  });
+
+  it("SG-6: a non-quarantine denial is NOT an AgentQuarantinedError", async () => {
+    const { mockAgent } = buildMock(mintBiscuit(["danger.op"]));
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/toolgate/preflight", method: "POST" })
+      .reply(200, { verdict: "deny", denied_reason: "policy_deny" })
+      .persist();
+    const client = mkClient(mockAgent);
+
+    const op = instrumentedTool("danger", "op", async () => {}, { riskTier: "critical" });
+    const err = await client
+      .task(["danger.op"])
+      .run(async () => op())
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(SigilDeniedError);
+    expect(err).not.toBeInstanceOf(AgentQuarantinedError);
   });
 
   it("high-risk tool: preflight allow proceeds", async () => {
