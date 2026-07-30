@@ -119,3 +119,23 @@ export class SigilApiError extends Error {
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
+
+/**
+ * SG-7 (ENT-94c): thrown when token issuance is rejected because the agent's
+ * credential is no longer valid — it has been ROTATED past its grace window or
+ * has EXPIRED under enforcement. sigil-core returns HTTP 422 with
+ * `code === "credential_rejected"`.
+ *
+ * Extends {@link SigilApiError} so existing `instanceof SigilApiError` handlers
+ * keep working, but it is a distinct, TERMINAL type: retrying with the same
+ * `serviceAccountId`/credential keeps being rejected. The operator must obtain the
+ * newly-rotated credential and reconfigure the client. A retry/backoff wrapper
+ * should recognise it and stop. Mirrors sigil-py's `CredentialRotatedError`.
+ */
+export class CredentialRotatedError extends SigilApiError {
+  constructor(message: string, opts: { statusCode?: number } = {}) {
+    super(message, opts);
+    this.name = "CredentialRotatedError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}

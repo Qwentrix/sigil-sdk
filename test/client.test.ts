@@ -2,9 +2,14 @@
  * Unit tests for SigilClient transport (endpoints, headers, status codes, JSON
  * handling) using undici's MockAgent as the injected dispatcher.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { MockAgent, type MockAgent as MockAgentType } from "undici";
-import { SigilClient, SigilApiError, SigilTransportError } from "../src/index.js";
+import {
+  SigilClient,
+  SigilApiError,
+  SigilTransportError,
+  CredentialRotatedError,
+} from "../src/index.js";
 
 const ORIGIN = "http://sigil-core:8120";
 
@@ -310,5 +315,217 @@ describe("SigilClient.redeemApproval", () => {
     await expect(client.redeemApproval("a/b", "tok")).resolves.toMatchObject({
       revocation_id: "rev-1",
     });
+  });
+});
+
+/**
+ * SG-7 (ENT-94c): credential-lifecycle handling on the token-issue path — a
+ * rotated/expired credential surfaces as a distinct TERMINAL error, and a
+ * near-expiry credential emits a one-time console.warn. Mirrors the sigil-py
+ * `TestCredentialLifecycle` suite so both SDKs behave identically.
+ */
+describe("SigilClient credential lifecycle (ENT-94c)", () => {
+  function issueTokenParams() {
+    return {
+      agentId: "agent-1",
+      serviceAccountId: "sa-1",
+      taskId: "task-1",
+      toolAllowlist: ["zep.search"],
+      ttlSeconds: 600,
+    };
+  }
+
+  function replyOk(mockAgent: MockAgentType, credentialExpiresAt?: string) {
+    const data: Record<string, unknown> = {
+      grant_id: "g1",
+      biscuit_token: "payload.sig",
+      revocation_id: "rev-1",
+      expires_at: "2030-01-01T00:00:00Z",
+    };
+    if (credentialExpiresAt !== undefined) data.credential_expires_at = credentialExpiresAt;
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/tokens/issue", method: "POST" })
+      .reply(201, data);
+  }
+
+  it("throws terminal CredentialRotatedError on 422 with code=credential_rejected", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/tokens/issue", method: "POST" })
+      .reply(422, { error: "credential superseded past grace window", code: "credential_rejected" });
+    const client = mkClient(mockAgent);
+    const err = await client.issueToken(issueTokenParams()).catch((e) => e);
+    expect(err).toBeInstanceOf(CredentialRotatedError);
+    // Distinct terminal type, but still an instanceof SigilApiError for existing handlers.
+    expect(err).toBeInstanceOf(SigilApiError);
+    expect((err as CredentialRotatedError).statusCode).toBe(422);
+  });
+
+  it("throws a plain SigilApiError on a 422 that lacks the credential_rejected code", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/tokens/issue", method: "POST" })
+      .reply(422, { error: "some other validation problem" });
+    const client = mkClient(mockAgent);
+    const err = await client.issueToken(issueTokenParams()).catch((e) => e);
+    expect(err).toBeInstanceOf(SigilApiError);
+    expect(err).not.toBeInstanceOf(CredentialRotatedError);
+  });
+
+  it("warns once when the credential expires within the near-expiry window", async () => {
+    const mockAgent = newMockAgent();
+    const soon = new Date(Date.now() + 2 * 86_400_000).toISOString(); // 2 days out
+    replyOk(mockAgent, soon);
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain("near expiry");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not warn when the credential is far from expiry", async () => {
+    const mockAgent = newMockAgent();
+    const far = new Date(Date.now() + 90 * 86_400_000).toISOString(); // 90 days out
+    replyOk(mockAgent, far);
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns only once for the same credential expiry across repeated issues", async () => {
+    const mockAgent = newMockAgent();
+    const soon = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    // Two identical successful responses.
+    replyOk(mockAgent, soon);
+    replyOk(mockAgent, soon);
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      await client.issueToken(issueTokenParams());
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not warn when the response omits credential_expires_at", async () => {
+    const mockAgent = newMockAgent();
+    replyOk(mockAgent); // no credential_expires_at field
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("throws a plain SigilApiError on a 422 with a non-JSON body (WAF/nginx intercept)", async () => {
+    const mockAgent = newMockAgent();
+    mockAgent
+      .get(ORIGIN)
+      .intercept({ path: "/internal/v1/sigil/tokens/issue", method: "POST" })
+      .reply(422, "<html>not json</html>");
+    const client = mkClient(mockAgent);
+    const err = await client.issueToken(issueTokenParams()).catch((e) => e);
+    expect(err).toBeInstanceOf(SigilApiError);
+    expect(err).not.toBeInstanceOf(CredentialRotatedError);
+  });
+
+  it("warns for an already-expired credential without a negative days-left value", async () => {
+    const mockAgent = newMockAgent();
+    const past = new Date(Date.now() - 2 * 86_400_000).toISOString(); // 2 days ago
+    replyOk(mockAgent, past);
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = warn.mock.calls[0][0] as string;
+      expect(line).toContain("~0.0 days left");
+      expect(line).not.toContain("~-");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("safely ignores a malformed credential_expires_at (no warn, no throw)", async () => {
+    const mockAgent = newMockAgent();
+    // A hostile server injecting a newline yields an unparseable timestamp (Date.parse → NaN).
+    // First line of defense against log injection: the string never reaches the warning.
+    replyOk(mockAgent, "2099-01-01T00:00:00Z\nFORGED: credential is fine");
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(client.issueToken(issueTokenParams())).resolves.toBeDefined();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("logs the normalized (re-serialized) timestamp, not the raw server string", async () => {
+    const mockAgent = newMockAgent();
+    // Parseable but non-canonical (offset form, no millis). Normalized output is '…Z' with millis.
+    const nonCanonical = new Date(Date.now() + 2 * 86_400_000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, "+00:00");
+    const canonical = new Date(Date.parse(nonCanonical)).toISOString();
+    replyOk(mockAgent, nonCanonical);
+    const client = mkClient(mockAgent, { credentialNearExpiryMs: 7 * 86_400_000 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await client.issueToken(issueTokenParams());
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = warn.mock.calls[0][0] as string;
+      expect(line).toContain(canonical);
+      expect(line).not.toContain(nonCanonical);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("rejects a non-numeric SIGIL_CREDENTIAL_NEAR_EXPIRY_MS env value at construction", () => {
+    const prev = process.env["SIGIL_CREDENTIAL_NEAR_EXPIRY_MS"];
+    process.env["SIGIL_CREDENTIAL_NEAR_EXPIRY_MS"] = "7d";
+    try {
+      expect(() => new SigilClient({
+        baseUrl: ORIGIN,
+        internalToken: "secret-tok",
+        serviceAccount: "sigil-node-sdk",
+        tenantId: "tenant-1",
+        agentId: "agent-1",
+        serviceAccountId: "sa-1",
+      })).toThrow(/credentialNearExpiryMs/);
+    } finally {
+      if (prev === undefined) delete process.env["SIGIL_CREDENTIAL_NEAR_EXPIRY_MS"];
+      else process.env["SIGIL_CREDENTIAL_NEAR_EXPIRY_MS"] = prev;
+    }
+  });
+
+  it("rejects a negative credentialNearExpiryMs at construction", () => {
+    expect(() => new SigilClient({
+      baseUrl: ORIGIN,
+      internalToken: "secret-tok",
+      serviceAccount: "sigil-node-sdk",
+      tenantId: "tenant-1",
+      agentId: "agent-1",
+      serviceAccountId: "sa-1",
+      credentialNearExpiryMs: -1,
+    })).toThrow(/credentialNearExpiryMs/);
   });
 });

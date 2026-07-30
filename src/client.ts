@@ -25,7 +25,7 @@ import { randomUUID } from "crypto";
 import { LogBuffer, Flusher } from "./buffer.js";
 import { OverflowWriter } from "./overflow.js";
 import { RevocationSubscriber } from "./subscriber.js";
-import { SigilTransportError, SigilApiError } from "./errors.js";
+import { SigilTransportError, SigilApiError, CredentialRotatedError } from "./errors.js";
 import { verifyLocal } from "./verify.js";
 import { currentTask } from "./context.js";
 import { setBiscuitToken } from "./internal.js";
@@ -86,6 +86,12 @@ export interface SigilClientConfig {
   approvalTimeoutMs?: number;
   /** Interval between approval-status polls in ms. Env: SIGIL_APPROVAL_POLL_INTERVAL_MS (default 2000). */
   approvalPollIntervalMs?: number;
+  /**
+   * SG-7 (ENT-94c): warn (once per distinct expiry) when a token-issue response's agent-credential
+   * `credential_expires_at` is within this many ms, so the operator can rotate before it stops
+   * working. Env: SIGIL_CREDENTIAL_NEAR_EXPIRY_MS (default 604800000 = 7 days).
+   */
+  credentialNearExpiryMs?: number;
   /** Disk overflow directory. Env: SIGIL_OVERFLOW_DIR (default ~/.sigil/overflow). */
   overflowDir?: string;
   /** Redis URL for the kill-switch subscriber. Env: SIGIL_REDIS_URL (subscriber off if unset). */
@@ -109,7 +115,14 @@ export interface IssueTokenResponse {
   grant_id: string;
   biscuit_token: string;
   revocation_id: string;
+  /** The TASK TOKEN's expiry (TTL-based). */
   expires_at: string;
+  /**
+   * SG-7 (ENT-94c): the agent CREDENTIAL's effective "valid until" — its expires_at, or the grace
+   * deadline if accepted during a rollover. Present only when the server's credential-lifecycle
+   * feature is enabled and the credential carries an expiry. Used for near-expiry warnings.
+   */
+  credential_expires_at?: string;
 }
 
 /** Parameters for {@link SigilClient.preflight}. */
@@ -303,7 +316,10 @@ export class SigilClient {
   readonly timeoutMs: number;
   readonly approvalTimeoutMs: number;
   readonly approvalPollIntervalMs: number;
+  readonly credentialNearExpiryMs: number;
 
+  // SG-7 (ENT-94c): distinct credential expiries already warned about (dedup near-expiry logs).
+  private readonly credentialNearExpiryWarned = new Set<string>();
   // NEVER expose — the internalauth service credential.
   private readonly internalToken: string;
   private readonly dispatcher: Dispatcher;
@@ -348,6 +364,12 @@ export class SigilClient {
     const envApInterval = process.env["SIGIL_APPROVAL_POLL_INTERVAL_MS"];
     this.approvalPollIntervalMs =
       config.approvalPollIntervalMs ?? (envApInterval ? parseInt(envApInterval, 10) : 2000);
+    const envNearExpiry = process.env["SIGIL_CREDENTIAL_NEAR_EXPIRY_MS"];
+    // Use Number() rather than parseInt(): parseInt("1e9") is 1 (silent truncation), which would
+    // quietly suppress every near-expiry warning. Number("1e9") is 1e9; a non-numeric string is
+    // NaN, caught by the finite check below and surfaced as a construction error (fail-safe).
+    this.credentialNearExpiryMs =
+      config.credentialNearExpiryMs ?? (envNearExpiry ? Number(envNearExpiry) : 604800000);
 
     if (this.failMode !== "closed" && this.failMode !== "open") {
       throw new Error('SigilClient: failMode must be "closed" or "open"');
@@ -359,6 +381,9 @@ export class SigilClient {
     }
     if (!Number.isFinite(this.approvalPollIntervalMs) || this.approvalPollIntervalMs <= 0) {
       throw new Error("SigilClient: approvalPollIntervalMs must be a finite number > 0");
+    }
+    if (!Number.isFinite(this.credentialNearExpiryMs) || this.credentialNearExpiryMs < 0) {
+      throw new Error("SigilClient: credentialNearExpiryMs must be a finite number >= 0");
     }
     if (!this.internalToken) {
       throw new Error(
@@ -574,9 +599,55 @@ export class SigilClient {
       body,
     );
     if (statusCode !== 201) {
+      // SG-7 (ENT-94c): a 422 with code="credential_rejected" means the agent's credential has
+      // been rotated past its grace window or expired under enforcement. Surface a distinct
+      // TERMINAL error so retry wrappers stop and the operator rotates the config.
+      if (statusCode === 422) {
+        let code: unknown;
+        try {
+          code = (JSON.parse(text) as { code?: unknown }).code;
+        } catch {
+          /* not JSON — fall through to the generic error */
+        }
+        if (code === "credential_rejected") {
+          throw new CredentialRotatedError(
+            "issueToken: credential rejected — it has been rotated or expired; obtain the new " +
+              "serviceAccountId/credential and reconfigure the client",
+            { statusCode },
+          );
+        }
+      }
       throw new SigilApiError(`issueToken: expected 201, got ${statusCode}`, { statusCode });
     }
-    return this.parseJson<IssueTokenResponse>(text, statusCode, "issueToken");
+    const result = this.parseJson<IssueTokenResponse>(text, statusCode, "issueToken");
+    this.warnIfCredentialNearExpiry(result);
+    return result;
+  }
+
+  /**
+   * SG-7 (ENT-94c): emit a one-time console.warn per distinct credential expiry when a token-issue
+   * response's `credential_expires_at` is within `credentialNearExpiryMs`. Best-effort and
+   * non-fatal — a missing/malformed field is silently ignored so a governed call is never broken.
+   */
+  private warnIfCredentialNearExpiry(result: IssueTokenResponse): void {
+    const raw = result.credential_expires_at;
+    if (!raw || this.credentialNearExpiryWarned.has(raw)) return;
+    const expiresMs = Date.parse(raw);
+    if (Number.isNaN(expiresMs)) return;
+    const msLeft = expiresMs - Date.now();
+    if (msLeft <= this.credentialNearExpiryMs) {
+      this.credentialNearExpiryWarned.add(raw);
+      // Log the normalized (re-serialized) timestamp, never the raw server string, so a
+      // rogue/MITM'd sigil-core cannot inject newlines/escape sequences into the log line.
+      // Clamp days-left at 0: an already-expired credential (accepted in observe mode) must not
+      // print a misleading negative "days left".
+      const daysLeft = Math.max(0, msLeft / 86_400_000);
+      // eslint-disable-next-line no-console
+      console.warn(
+        `sigil: agent credential is near expiry (valid until ${new Date(expiresMs).toISOString()}, ` +
+          `~${daysLeft.toFixed(1)} days left); rotate the credential before it stops working.`,
+      );
+    }
   }
 
   /** POST /internal/v1/sigil/toolgate/preflight → 200. */

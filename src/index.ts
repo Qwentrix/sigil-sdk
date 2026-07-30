@@ -39,6 +39,7 @@ export {
   SigilDeniedError,
   SigilUnreachableDeniedError,
   AgentQuarantinedError,
+  CredentialRotatedError,
   TERMINAL_QUARANTINE_REASONS,
   SigilTransportError,
   SigilApiError,
