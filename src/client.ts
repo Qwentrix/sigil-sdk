@@ -28,7 +28,15 @@ import { RevocationSubscriber } from "./subscriber.js";
 import { SigilTransportError, SigilApiError, CredentialRotatedError } from "./errors.js";
 import { verifyLocal } from "./verify.js";
 import { currentTask } from "./context.js";
-import { setBiscuitToken } from "./internal.js";
+import { setBiscuitToken, getBiscuitToken } from "./internal.js";
+import { createHash } from "node:crypto";
+import { DpopKey } from "./dpop.js";
+import {
+  McpToken,
+  SigilTokenExchangeError,
+  SigilTokenExchangeDeniedError,
+  mcpCacheKey,
+} from "./mcp.js";
 
 /** Maximum number of events accepted by sigil-core per log-batch call. */
 const MAX_BATCH_SIZE = 100;
@@ -98,6 +106,14 @@ export interface SigilClientConfig {
   redisUrl?: string;
   /** Custom undici dispatcher (dependency injection for tests). */
   dispatcher?: Dispatcher;
+  /**
+   * SG-8 #393: OAuth issuer base for the MCP token endpoint + DPoP htu. Defaults to baseUrl (the
+   * /oauth/token endpoint is on the same sigil-core echo); override when the token endpoint is
+   * fronted at a different public host. Env: SIGIL_OAUTH_ISSUER.
+   */
+  oauthIssuer?: string;
+  /** Cache near-expiry refresh window for mcpToken() in ms. Env: SIGIL_MCP_TOKEN_LEEWAY_MS (default 30000). */
+  mcpTokenLeewayMs?: number;
 }
 
 /** Parameters for {@link SigilClient.issueToken}. */
@@ -318,6 +334,13 @@ export class SigilClient {
   readonly approvalPollIntervalMs: number;
   readonly credentialNearExpiryMs: number;
 
+  // SG-8 #393: MCP token-exchange config + per-client cache/singleflight/DPoP key.
+  private readonly oauthIssuer: string;
+  private readonly mcpTokenLeewaySec: number;
+  private dpopKey?: DpopKey;
+  private readonly mcpCache = new Map<string, McpToken>();
+  private readonly mcpInflight = new Map<string, Promise<McpToken>>();
+
   // SG-7 (ENT-94c): distinct credential expiries already warned about (dedup near-expiry logs).
   private readonly credentialNearExpiryWarned = new Set<string>();
   // NEVER expose — the internalauth service credential.
@@ -358,6 +381,19 @@ export class SigilClient {
     this.activeKid = config.activeKid || process.env["SIGIL_BISCUIT_ACTIVE_KID"] || "";
     const envTimeout = process.env["SIGIL_TIMEOUT_MS"];
     this.timeoutMs = config.timeoutMs ?? (envTimeout ? parseInt(envTimeout, 10) : 5000);
+    // SG-8 #393: oauthIssuer defaults to baseUrl; sets both the /oauth/token target and the DPoP htu.
+    this.oauthIssuer = (
+      config.oauthIssuer ||
+      process.env["SIGIL_OAUTH_ISSUER"] ||
+      this.baseUrl
+    ).replace(/\/+$/, "");
+    const envLeeway = process.env["SIGIL_MCP_TOKEN_LEEWAY_MS"];
+    this.mcpTokenLeewaySec =
+      (config.mcpTokenLeewayMs != null
+        ? config.mcpTokenLeewayMs
+        : envLeeway
+          ? Number(envLeeway)
+          : 30000) / 1000;
     const envApTimeout = process.env["SIGIL_APPROVAL_TIMEOUT_MS"];
     this.approvalTimeoutMs =
       config.approvalTimeoutMs ?? (envApTimeout ? parseInt(envApTimeout, 10) : 300000);
@@ -385,6 +421,11 @@ export class SigilClient {
     if (!Number.isFinite(this.credentialNearExpiryMs) || this.credentialNearExpiryMs < 0) {
       throw new Error("SigilClient: credentialNearExpiryMs must be a finite number >= 0");
     }
+    // A NaN leeway would make the cache freshness test always false (mint every call); a negative
+    // one would serve tokens right up to expiry. Match the other numeric guards + the Python side.
+    if (!Number.isFinite(this.mcpTokenLeewaySec) || this.mcpTokenLeewaySec < 0) {
+      throw new Error("SigilClient: mcpTokenLeewayMs must be a finite number >= 0");
+    }
     if (!this.internalToken) {
       throw new Error(
         "SigilClient: internalToken is required. Pass it directly or set SIGIL_SDK_TOKEN.",
@@ -402,6 +443,30 @@ export class SigilClient {
       }
     } catch {
       /* invalid URL surfaces on first request */
+    }
+    // SG-8 #393: same warning for oauthIssuer when it diverges from baseUrl — mcpToken() sends the
+    // agent Biscuit (the credential) to {oauthIssuer}/oauth/token, so a plaintext public issuer
+    // would leak it. (When it equals baseUrl the check above already covered it.)
+    if (this.oauthIssuer !== this.baseUrl) {
+      let issuerUrl: URL;
+      try {
+        issuerUrl = new URL(this.oauthIssuer);
+      } catch {
+        // Fail fast at construction rather than surfacing a raw TypeError from new URL() on the
+        // first mcpToken() call (which would escape the caller's typed error handling).
+        throw new Error(`SigilClient: oauthIssuer "${this.oauthIssuer}" is not a valid URL`);
+      }
+      if (
+        issuerUrl.protocol === "http:" &&
+        issuerUrl.hostname !== "localhost" &&
+        issuerUrl.hostname !== "127.0.0.1"
+      ) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `sigil: oauthIssuer ${this.oauthIssuer} uses http:// with a non-localhost host; the ` +
+            `Biscuit subject_token will be sent in plaintext. Use https:// in production.`,
+        );
+      }
     }
 
     if (this.failMode === "open") {
@@ -622,6 +687,167 @@ export class SigilClient {
     const result = this.parseJson<IssueTokenResponse>(text, statusCode, "issueToken");
     this.warnIfCredentialNearExpiry(result);
     return result;
+  }
+
+  // ── SG-8 #393: MCP token exchange ─────────────────────────────────────────────
+
+  private mcpTokenUrl(): string {
+    return `${this.oauthIssuer}/oauth/token`;
+  }
+
+  private getDpopKey(): DpopKey {
+    // Single-threaded event loop → no lock needed; one key per client.
+    if (!this.dpopKey) this.dpopKey = new DpopKey();
+    return this.dpopKey;
+  }
+
+  /**
+   * Exchange the agent Biscuit for a short-lived MCP access token (RFC 8693).
+   * POST {oauthIssuer}/oauth/token — unauthenticated (the Biscuit is the credential). The Biscuit
+   * is taken from params.subjectToken or the current task context. Results are cached per
+   * (biscuit, resource, scope, dpop) until mcpTokenLeewayMs before expiry; concurrent calls for the
+   * same key share one request (singleflight).
+   */
+  async mcpToken(params: {
+    resource: string;
+    scope?: string[];
+    dpop?: boolean;
+    subjectToken?: string;
+  }): Promise<McpToken> {
+    const dpop = params.dpop ?? false;
+    let biscuit = params.subjectToken;
+    if (!biscuit) {
+      const task = currentTask.getStore();
+      biscuit = task ? getBiscuitToken(task) : undefined;
+    }
+    if (!biscuit) {
+      throw new Error(
+        "mcpToken: no agent biscuit — call inside client.task(...).run() or pass subjectToken",
+      );
+    }
+    // Fingerprint (not the Biscuit) partitions the cache per-agent so two callers with different
+    // subject tokens for the same resource/scope/dpop never share a token.
+    const biscuitFp = createHash("sha256").update(biscuit, "utf8").digest("hex").slice(0, 32);
+    const key = mcpCacheKey(biscuitFp, params.resource, params.scope, dpop);
+    const nowSec = Date.now() / 1000;
+    const cached = this.mcpCache.get(key);
+    if (cached && cached.expiresAt - nowSec > this.mcpTokenLeewaySec) return cached;
+    const inflight = this.mcpInflight.get(key);
+    if (inflight) return inflight;
+    const p = this.mintMcpToken(biscuit, params.resource, params.scope, dpop)
+      .then((tok) => {
+        // Opportunistic eviction of fully-expired entries so a long-lived client issuing tokens for
+        // many distinct keys (e.g. one biscuit per task) does not grow the cache without bound.
+        const cutoff = Date.now() / 1000;
+        for (const [k, v] of this.mcpCache) {
+          if (v.expiresAt <= cutoff) this.mcpCache.delete(k);
+        }
+        this.mcpCache.set(key, tok);
+        return tok;
+      })
+      .finally(() => {
+        this.mcpInflight.delete(key);
+      });
+    this.mcpInflight.set(key, p);
+    return p;
+  }
+
+  private async mintMcpToken(
+    biscuit: string,
+    resource: string,
+    scope: string[] | undefined,
+    dpop: boolean,
+  ): Promise<McpToken> {
+    const url = this.mcpTokenUrl();
+    const form: Record<string, string> = {
+      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+      subject_token_type: "urn:qwentrix:biscuit",
+      subject_token: biscuit,
+      resource,
+    };
+    if (scope && scope.length) form["scope"] = scope.join(" ");
+
+    let dpopKey: DpopKey | undefined;
+    const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" };
+    if (dpop) {
+      dpopKey = this.getDpopKey();
+      headers["dpop"] = dpopKey.proof(url, "POST");
+    }
+
+    const u = new URL(url);
+    let res: Dispatcher.ResponseData;
+    try {
+      res = await this.dispatcher.request({
+        origin: u.origin,
+        path: `${u.pathname}${u.search}`,
+        method: "POST",
+        headers,
+        body: new URLSearchParams(form).toString(),
+        headersTimeout: this.timeoutMs,
+        bodyTimeout: this.timeoutMs,
+      });
+    } catch {
+      throw new SigilTransportError("mcpToken: transport error reaching oauth endpoint", {
+        method: "POST",
+        url,
+      });
+    }
+    let text: string;
+    try {
+      text = await res.body.text();
+    } catch {
+      throw new SigilTransportError("mcpToken: transport error reading oauth response", {
+        method: "POST",
+        url,
+      });
+    }
+    if (res.statusCode !== 200) throw this.raiseTokenExchangeError(res.statusCode, text);
+
+    const body = this.parseJson<{
+      access_token?: string;
+      token_type?: string;
+      scope?: string;
+      expires_in?: number;
+    }>(text, res.statusCode, "mcpToken");
+    const accessToken = body.access_token ?? "";
+    if (!accessToken) {
+      throw new SigilApiError("mcpToken: response missing access_token", { statusCode: res.statusCode });
+    }
+    // A non-positive expires_in would make expiresAt ≈ now, so every later call would treat the
+    // cached token as stale and re-mint — reject it as a malformed response.
+    const expiresIn = Number(body.expires_in);
+    if (!Number.isFinite(expiresIn) || expiresIn <= 0) {
+      throw new SigilApiError(`mcpToken: invalid expires_in ${JSON.stringify(body.expires_in)}`, {
+        statusCode: res.statusCode,
+      });
+    }
+    const scopeStr = body.scope ?? "";
+    return new McpToken(
+      {
+        accessToken,
+        tokenType: body.token_type === "DPoP" ? "DPoP" : "Bearer",
+        scope: scopeStr ? scopeStr.split(/\s+/).filter(Boolean) : [],
+        expiresIn,
+        expiresAt: Date.now() / 1000 + expiresIn,
+        resource,
+      },
+      dpopKey,
+    );
+  }
+
+  private raiseTokenExchangeError(statusCode: number, text: string): never {
+    let code = "";
+    let desc = "";
+    try {
+      const b = JSON.parse(text) as { error?: unknown; error_description?: unknown };
+      code = typeof b.error === "string" ? b.error : "";
+      desc = typeof b.error_description === "string" ? b.error_description : "";
+    } catch {
+      /* not a JSON error object */
+    }
+    if (!code) throw new SigilApiError(`mcpToken: unexpected status ${statusCode}`, { statusCode });
+    if (code === "access_denied") throw new SigilTokenExchangeDeniedError(code, desc, { statusCode });
+    throw new SigilTokenExchangeError(code, desc, { statusCode });
   }
 
   /**

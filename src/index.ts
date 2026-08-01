@@ -50,3 +50,6 @@ export type { VerifyResult, VerifyReason, VerifyLocalOptions } from "./verify.js
 
 export { redactArgs, redact, redactSafe, argsHash, canonicalJson } from "./redaction.js";
 export type { RedactionResult, DlpCategory } from "./redaction.js";
+
+export { McpToken, SigilTokenExchangeError, SigilTokenExchangeDeniedError } from "./mcp.js";
+export type { McpTokenData } from "./mcp.js";
