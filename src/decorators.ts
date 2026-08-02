@@ -43,7 +43,9 @@ import {
 import { argsHash, redactSafe } from "./redaction.js";
 import { verifyLocal } from "./verify.js";
 import { getBiscuitToken } from "./internal.js";
+import { PROMPT_LOG_KIND, type PromptLogEvent } from "./buffer.js";
 import { performance } from "node:perf_hooks";
+import { createHash } from "crypto";
 
 const HIGH_RISK_TIERS = new Set<string>(["high", "critical"]);
 
@@ -99,6 +101,12 @@ export interface InstrumentedToolOptions {
 export interface InstrumentedLlmOptions {
   /** Risk tier (default "low"). */
   riskTier?: RiskTier;
+  /**
+   * Concrete model id for the SG-9 prompt-log row (e.g. "gpt-4o"). When omitted, the SDK
+   * derives it best-effort from the call's `model` argument, then the result object's
+   * `.model`, then falls back to the tool `name`.
+   */
+  model?: string;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -466,6 +474,144 @@ async function governanceCheck(
  * Execute `fn`, time it, and emit exactly one audit event (try/finally so an
  * error from `fn` produces outcome="error" instead of a dropped event).
  */
+// ────────────────────────────────────────────────────────────────────────────
+// SG-9 SP-1 (ENT-91): Task-Replay prompt-log lane (instrumentedLlm enrichment)
+// ────────────────────────────────────────────────────────────────────────────
+
+// Chars of the response kept in the DLP-scrubbed sample. Bounds the buffered/overflowed
+// event size; the full response is never stored (only its hash + this redacted head).
+const RESPONSE_SAMPLE_MAX = 2000;
+// Chars of serialized prompt_redacted kept — bounds it the same way RESPONSE_SAMPLE_MAX bounds
+// the response sample (one log-prompt is one DB row per LLM call).
+const PROMPT_REDACTED_MAX = 4000;
+
+/** Per-call inputs the prompt-log builder needs, captured by instrumentedLlm before execution. */
+interface PromptLogCtx {
+  namespace: string;
+  toolName: string;
+  explicitModel: string | undefined;
+  promptText: string;
+  promptRedacted: unknown;
+  args: unknown[];
+}
+
+/** Best-effort string form of an LLM result for hashing + sampling. Never throws. */
+function extractResponseText(result: unknown): string {
+  if (result === null || result === undefined) return ""; // no response captured, not "null"/""
+  try {
+    const r = result as Record<string, unknown> | null;
+    const choices = (r?.["choices"] ?? undefined) as unknown;
+    if (Array.isArray(choices) && choices.length > 0) {
+      const first = choices[0] as Record<string, unknown>;
+      const msg = first?.["message"] as Record<string, unknown> | undefined;
+      const content = msg?.["content"];
+      if (typeof content === "string") return content;
+      const textField = first?.["text"];
+      if (typeof textField === "string") return textField;
+    }
+    if (typeof result === "string") return result;
+  } catch {
+    /* fall through to the generic stringifier */
+  }
+  try {
+    return typeof result === "string" ? result : JSON.stringify(result) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Best-effort [promptTokens, completionTokens] from an LLM result's `usage`. Never throws. */
+function extractTokens(result: unknown): [number, number] {
+  try {
+    const usage = (result as Record<string, unknown> | null)?.["usage"] as
+      | Record<string, unknown>
+      | undefined;
+    if (usage) {
+      const g = (k: string): number => {
+        const v = usage[k];
+        return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : 0;
+      };
+      return [g("prompt_tokens"), g("completion_tokens")];
+    }
+  } catch {
+    /* ignore */
+  }
+  return [0, 0];
+}
+
+/** Scan the call args for an object carrying a string `model` (the near-universal LLM convention). */
+function modelFromArgs(args: unknown[]): string | undefined {
+  for (const a of args) {
+    if (a !== null && typeof a === "object" && "model" in a) {
+      const m = (a as Record<string, unknown>)["model"];
+      if (typeof m === "string" && m) return m;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the concrete model id for the prompt-log row (never empty — the column is NOT NULL).
+ * Precedence: explicit `options.model` > the call's `model` arg > the result object's `.model`
+ * > the tool `name` as a coarse fallback.
+ */
+function resolveModel(
+  explicit: string | undefined,
+  toolName: string,
+  args: unknown[],
+  result: unknown,
+): string {
+  if (explicit) return explicit;
+  const fromArgs = modelFromArgs(args);
+  if (fromArgs) return fromArgs;
+  const fromResult = (result as Record<string, unknown> | null)?.["model"];
+  if (typeof fromResult === "string" && fromResult) return fromResult;
+  return toolName;
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Build the tagged prompt-log event for the buffer (hashes + DLP-redacted samples only). */
+function buildPromptLogEvent(
+  ctx: PromptLogCtx,
+  taskId: string,
+  agentId: string,
+  result: unknown,
+  latencyMs: number,
+): PromptLogEvent {
+  const responseText = extractResponseText(result);
+  const [tokenIn, tokenOut] = extractTokens(result);
+  // Redact a margin window BEFORE truncating so a DLP pattern straddling the cut is still
+  // scrubbed (response_hash is over the full text; only this sample is bounded).
+  const redactedSample = redactSafe({ text: responseText.slice(0, RESPONSE_SAMPLE_MAX * 2) });
+  const sampleText = String(redactedSample["text"] ?? "").slice(0, RESPONSE_SAMPLE_MAX);
+  // Bound prompt_redacted's serialized size (already DLP-scrubbed; just size-capped).
+  let promptRedacted: unknown =
+    ctx.promptRedacted !== null && typeof ctx.promptRedacted === "object"
+      ? ctx.promptRedacted
+      : { args: ctx.promptRedacted };
+  const prJson = JSON.stringify(promptRedacted) ?? "";
+  if (prJson.length > PROMPT_REDACTED_MAX) {
+    promptRedacted = { _truncated: true, preview: prJson.slice(0, PROMPT_REDACTED_MAX) };
+  }
+  return {
+    _sigilKind: PROMPT_LOG_KIND,
+    task_id: taskId,
+    agent_id: agentId,
+    prompt_hash: sha256Hex(ctx.promptText),
+    prompt_redacted: promptRedacted,
+    response_hash: sha256Hex(responseText),
+    response_sampled: { text: sampleText },
+    model: resolveModel(ctx.explicitModel, ctx.toolName, ctx.args, result),
+    model_provider: ctx.namespace,
+    token_count_input: tokenIn,
+    token_count_output: tokenOut,
+    latency_ms: latencyMs,
+  };
+}
+
 async function executeAudit<T>(
   fn: () => T | Promise<T>,
   client: SigilClient,
@@ -479,11 +625,14 @@ async function executeAudit<T>(
   argsRedacted: unknown,
   approvalGrantId: string | undefined,
   promptEntropy = 0,
+  promptLogCtx?: PromptLogCtx,
 ): Promise<T> {
   const t0 = performance.now();
   let outcome = "allowed";
+  let result: T | undefined;
   try {
-    return await fn();
+    result = await fn();
+    return result;
   } catch (e) {
     outcome = "error";
     throw e;
@@ -497,6 +646,17 @@ async function executeAudit<T>(
         promptEntropy,
       }),
     );
+    // SG-9 SP-1: additive prompt-log lane for instrumentedLlm — enrichment on top of the
+    // authoritative tool-invocation event above. Buffered (non-blocking, same durability:
+    // overflow-backed + drained on close). Only on success (needs a real response) and
+    // best-effort — a build failure never affects the governed call.
+    if (promptLogCtx !== undefined && outcome === "allowed") {
+      try {
+        client.pushAudit(buildPromptLogEvent(promptLogCtx, taskId, agentId, result, latencyMs));
+      } catch {
+        /* enrichment lane — never propagate into the governed call */
+      }
+    }
   }
 }
 
@@ -613,7 +773,17 @@ export function instrumentedLlm<A extends unknown[], R>(
 
     // SG-5: extract the prompt text using the robust helper (handles string,
     // messages-array, and options-object calling conventions) and compute entropy.
-    const entropy = shannonEntropy(extractPromptText(args));
+    // SG-9 SP-1: the same extracted text feeds the prompt-log lane below.
+    const promptText = extractPromptText(args);
+    const entropy = shannonEntropy(promptText);
+    const promptLogCtx: PromptLogCtx = {
+      namespace,
+      toolName: name,
+      explicitModel: options.model,
+      promptText,
+      promptRedacted: redacted,
+      args,
+    };
 
     const { failOpen, approvalGrantId } = await governanceCheck(
       task,
@@ -641,6 +811,7 @@ export function instrumentedLlm<A extends unknown[], R>(
       redacted,
       approvalGrantId,
       entropy,
+      promptLogCtx,
     );
   };
 }

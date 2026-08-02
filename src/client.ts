@@ -22,10 +22,15 @@
  */
 import { Agent, type Dispatcher } from "undici";
 import { randomUUID } from "crypto";
-import { LogBuffer, Flusher } from "./buffer.js";
+import { LogBuffer, Flusher, type BufferedEvent, type PromptLogEvent } from "./buffer.js";
 import { OverflowWriter } from "./overflow.js";
 import { RevocationSubscriber } from "./subscriber.js";
-import { SigilTransportError, SigilApiError, CredentialRotatedError } from "./errors.js";
+import {
+  SigilTransportError,
+  SigilApiError,
+  SigilDeniedError,
+  CredentialRotatedError,
+} from "./errors.js";
 import { verifyLocal } from "./verify.js";
 import { currentTask } from "./context.js";
 import { setBiscuitToken, getBiscuitToken } from "./internal.js";
@@ -264,6 +269,32 @@ export class SigilTaskContext {
   /** @internal — effective agent id for this task (override ?? client default). */
   get effectiveAgentId(): string {
     return this._effectiveAgentId;
+  }
+
+  /**
+   * Record an agent handoff from THIS task to `childAgentId` (SG-9 SP-1 / ENT-91). Parent task +
+   * agent come from this active context (never client-supplied). The child task is the caller's to
+   * create; if `opts.childTaskId` is omitted a fresh UUID is generated and returned so the caller
+   * can open the child agent's task with it. Returns `{ handoffId, childTaskId }`.
+   */
+  async handoff(
+    childAgentId: string,
+    scopeDelta: unknown,
+    opts: { childTaskId?: string; authorizedByUserId?: string } = {},
+  ): Promise<{ handoffId: string; childTaskId: string }> {
+    if (this._taskId === null) {
+      throw new SigilDeniedError("no_task", "handoff", "");
+    }
+    const childTask = opts.childTaskId ?? randomUUID();
+    const result = await this._client.recordHandoff({
+      parentTaskId: this._taskId,
+      parentAgentId: this._effectiveAgentId,
+      childAgentId,
+      childTaskId: childTask,
+      scopeDelta,
+      authorizedByUserId: opts.authorizedByUserId,
+    });
+    return { handoffId: result.handoff_id, childTaskId: childTask };
   }
 
   /** @internal — effective tools warmed from the issued token. */
@@ -543,13 +574,13 @@ export class SigilClient {
     return this.subscriber?.isRevoked(agentId, taskId) ?? false;
   }
 
-  /** @internal — buffer one audit event for the background flusher. */
-  pushAudit(event: AuditEvent): void {
+  /** @internal — buffer one event (tool-invocation or SG-9 prompt-log) for the flusher. */
+  pushAudit(event: BufferedEvent): void {
     this.logBuffer.push(event);
   }
 
   /** @internal — write one event straight to disk overflow (fail-closed denials). */
-  overflowWrite(event: AuditEvent): void {
+  overflowWrite(event: BufferedEvent): void {
     this.overflow.write(event);
   }
 
@@ -972,6 +1003,76 @@ export class SigilClient {
       throw new SigilApiError(`logBatch: expected 202, got ${statusCode}`, { statusCode });
     }
     return this.parseJson<{ accepted: number }>(text, statusCode, "logBatch");
+  }
+
+  /**
+   * POST /internal/v1/sigil/tasks/:taskId/log-prompt → 202. SG-9 SP-1 (ENT-91).
+   *
+   * Writes one prompt-log row for the Task-Replay prompt lane. Unlike {@link logBatch}
+   * (a homogeneous batch of tool events), a prompt-log targets a per-task endpoint and is
+   * far lower-volume (one per governed LLM call), so the flusher sends it directly. Called
+   * best-effort by `@instrumentedLlm`: a failure never breaks the governed call, because the
+   * tool-invocation event remains the authoritative record. Raw prompt/response text is never
+   * sent — only hashes + the DLP-redacted samples carried on `ev`.
+   */
+  async logPrompt(ev: PromptLogEvent): Promise<{ status: string }> {
+    const { statusCode, text } = await this.post(
+      `/internal/v1/sigil/tasks/${encodeURIComponent(ev.task_id)}/log-prompt`,
+      this.toolgateHeaders(),
+      {
+        agent_id: ev.agent_id,
+        prompt_hash: ev.prompt_hash,
+        prompt_redacted: ev.prompt_redacted,
+        response_hash: ev.response_hash,
+        response_sampled: ev.response_sampled,
+        model: ev.model,
+        model_provider: ev.model_provider,
+        token_count_input: ev.token_count_input,
+        token_count_output: ev.token_count_output,
+        latency_ms: ev.latency_ms,
+      },
+    );
+    if (statusCode !== 202) {
+      throw new SigilApiError(`logPrompt: expected 202, got ${statusCode}`, { statusCode });
+    }
+    return this.parseJson<{ status: string }>(text, statusCode, "logPrompt");
+  }
+
+  /**
+   * POST /internal/v1/sigil/handoffs → 201. SG-9 SP-1 (ENT-91) handoff lane.
+   *
+   * Records the handoff EVENT only — parent task/agent identify the spawning task; the child task
+   * is created by the caller out-of-band. Tenant is carried by the internalauth headers, never the
+   * body. Prefer {@link SigilTaskContext.handoff}, which fills parent task/agent from the context.
+   */
+  async recordHandoff(params: {
+    parentTaskId: string;
+    parentAgentId: string;
+    childAgentId: string;
+    childTaskId: string;
+    scopeDelta: unknown;
+    authorizedByUserId?: string;
+  }): Promise<{ handoff_id: string }> {
+    const body: Record<string, unknown> = {
+      parent_task_id: params.parentTaskId,
+      parent_agent_id: params.parentAgentId,
+      child_agent_id: params.childAgentId,
+      child_task_id: params.childTaskId,
+      scope_delta: params.scopeDelta,
+    };
+    if (params.authorizedByUserId) body["authorized_by_user_id"] = params.authorizedByUserId;
+    // toolgateHeaders() is reused for its X-Tenant-ID + internalauth bundle; the extra
+    // X-Sigil-Agent-ID it adds is harmless here (the /handoffs route is its own group, not the
+    // rate-limited toolgate group) and carries the acting agent for attribution.
+    const { statusCode, text } = await this.post(
+      "/internal/v1/sigil/handoffs",
+      this.toolgateHeaders(),
+      body,
+    );
+    if (statusCode !== 201) {
+      throw new SigilApiError(`recordHandoff: expected 201, got ${statusCode}`, { statusCode });
+    }
+    return this.parseJson<{ handoff_id: string }>(text, statusCode, "recordHandoff");
   }
 
   /** Returns a `SigilTaskContext` for the given tool allowlist. Use `.run(fn)`. */

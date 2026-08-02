@@ -17,7 +17,8 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import type { SigilClient, AuditEvent } from "./client.js";
+import type { SigilClient } from "./client.js";
+import { partitionEvents, type BufferedEvent } from "./buffer.js";
 
 const DEFAULT_OVERFLOW_DIR = path.join(os.homedir(), ".sigil", "overflow");
 const MAX_OVERFLOW_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB
@@ -69,7 +70,7 @@ export class OverflowWriter {
   }
 
   /** Append one event to the current day's overflow file (best-effort). */
-  write(event: AuditEvent): void {
+  write(event: BufferedEvent): void {
     if (!this.writable) return;
     try {
       const p = this.currentPath();
@@ -142,24 +143,39 @@ export class OverflowWriter {
       return;
     }
 
-    const events: AuditEvent[] = [];
+    const events: BufferedEvent[] = [];
     for (const line of lines) {
       try {
-        events.push(JSON.parse(line) as AuditEvent);
+        events.push(JSON.parse(line) as BufferedEvent);
       } catch {
         // skip corrupt lines
       }
     }
 
+    // SG-9 SP-1: a file may hold both tool-invocation events (→ logBatch) and prompt-log
+    // events (→ logPrompt). Route each kind to its own endpoint; a prompt-log replayed
+    // through logBatch would be a malformed tool event.
+    const { tool, prompts } = partitionEvents(events);
+
     let allOk = true;
-    for (let i = 0; i < events.length; i += REPLAY_CHUNK) {
+    for (let i = 0; i < tool.length; i += REPLAY_CHUNK) {
       try {
-        await client.logBatch(events.slice(i, i + REPLAY_CHUNK));
+        await client.logBatch(tool.slice(i, i + REPLAY_CHUNK));
       } catch {
         // Any delivery failure (transport, unexpected status, or otherwise)
         // leaves the file intact for the next successful connection.
         allOk = false;
         break;
+      }
+    }
+    if (allOk) {
+      for (const ev of prompts) {
+        try {
+          await client.logPrompt(ev);
+        } catch {
+          allOk = false;
+          break;
+        }
       }
     }
 
